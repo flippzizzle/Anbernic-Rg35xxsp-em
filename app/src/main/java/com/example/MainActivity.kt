@@ -140,6 +140,13 @@ private fun SpAppLabRoot(viewModel: EmulatorViewModel) {
       }
     }
 
+  val folderPickerLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+      if (treeUri != null) {
+        viewModel.importDirectoryFromUri(treeUri)
+      }
+    }
+
   LaunchedEffect(state.importMessage) {
     val msg = state.importMessage
     if (msg != null) {
@@ -210,6 +217,10 @@ private fun SpAppLabRoot(viewModel: EmulatorViewModel) {
       onPickFile = {
         showLibrarySheet = false
         filePickerLauncher.launch(arrayOf("*/*"))
+      },
+      onPickFolder = {
+        showLibrarySheet = false
+        folderPickerLauncher.launch(null)
       },
       onDismiss = { showLibrarySheet = false },
     )

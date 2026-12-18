@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.Memory
@@ -31,8 +32,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -68,6 +70,7 @@ fun AppLibrarySheet(
   onSelectApp: (AnbernicAppEntry) -> Unit,
   onDeleteApp: (String) -> Unit,
   onPickFile: () -> Unit,
+  onPickFolder: () -> Unit,
   onDismiss: () -> Unit,
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -79,36 +82,43 @@ fun AppLibrarySheet(
     containerColor = WorkbenchSurface,
   ) {
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = "Anbernic App Cartridge Bay",
-            style = MaterialTheme.typography.titleMedium,
-          )
-          Text(
-            text = "Runs .zip, .love, .lua, .py, .html, .sh, .ch8",
-            style = MaterialTheme.typography.bodyMedium,
-            color = WorkbenchTextSecondary,
-          )
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        Button(
-          onClick = onPickFile,
-          modifier = Modifier.testTag("sheet_load_file_button"),
+      Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+          text = "Anbernic App Cartridge Bay",
+          style = MaterialTheme.typography.titleMedium,
+        )
+        Text(
+          text = "Load .zip/.love/.py/.lua/.html files or install an APPS folder",
+          style = MaterialTheme.typography.bodyMedium,
+          color = WorkbenchTextSecondary,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(modifier = Modifier.width(4.dp))
-          Text("Load App")
+          Button(
+            onClick = onPickFile,
+            modifier = Modifier.weight(1f).testTag("sheet_load_file_button"),
+          ) {
+            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(4.dp))
+            Text("Load Zip / File")
+          }
+          OutlinedButton(
+            onClick = onPickFolder,
+            modifier = Modifier.weight(1f).testTag("sheet_install_folder_button"),
+          ) {
+            Icon(Icons.Filled.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(4.dp))
+            Text("SD Folder")
+          }
         }
       }
 
       Spacer(modifier = Modifier.height(10.dp))
 
-      TabRow(selectedTabIndex = selectedTab, containerColor = WorkbenchSurface) {
+      PrimaryTabRow(selectedTabIndex = selectedTab, containerColor = WorkbenchSurface) {
         Tab(
           selected = selectedTab == 0,
           onClick = { selectedTab = 0 },
@@ -117,7 +127,7 @@ fun AppLibrarySheet(
         Tab(
           selected = selectedTab == 1,
           onClick = { selectedTab = 1 },
-          text = { Text("How to Upload & SDK") },
+          text = { Text("Install & SDK Guide") },
         )
       }
 
@@ -258,13 +268,26 @@ private fun SdkQuickGuideView(modifier: Modifier = Modifier) {
   ) {
     item {
       Text(
-        text = "How to Upload & Run Your Anbernic App",
+        text = "Option A: Load a .zip or single file",
         style = MaterialTheme.typography.titleSmall,
         color = AccentCyan,
       )
       Text(
         text =
-          "Copy your project folder or .zip onto your phone (Downloads / Drive / USB), tap the Folder icon in the top bar (or 'Load App'), and pick the file. SP App Lab automatically extracts .zip bundles and launches the matching 640x480 runtime:",
+          "Tap the top-bar Folder icon or 'Load Zip / File'. Zip archives with subfolders (e.g., MyApp/game.py or MyApp/main.lua) are extracted automatically and launched at 640x480.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = WorkbenchTextSecondary,
+      )
+    }
+    item {
+      Text(
+        text = "Option B: Install to Virtual SD (like a real Anbernic)",
+        style = MaterialTheme.typography.titleSmall,
+        color = AccentEmerald,
+      )
+      Text(
+        text =
+          "Tap 'SD Folder' and select your project folder (e.g., Equine Studio/) or your entire Roms/APPS/ folder. Files are copied to the Virtual Anbernic SD Card so .sh launchers and companion folders link and run together.",
         style = MaterialTheme.typography.bodyMedium,
         color = WorkbenchTextSecondary,
       )

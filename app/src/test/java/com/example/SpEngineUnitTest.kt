@@ -131,4 +131,92 @@ class SpEngineUnitTest {
       dir.deleteRecursively()
     }
   }
+
+  @Test
+  fun pygameRuntimeSupportsDocstringsTypeAnnotationsSubfolderAssetsAndJoystick() {
+    val root = createTempDirectory("py_studio_test").toFile()
+    try {
+      val sub = File(root, "Equine Studio").apply { mkdirs() }
+      File(sub, "save.json").writeText("""{"stable": "Emerald Downs", "gold": 250}""")
+      File(sub, "game.py").writeText(
+        """
+        ${"\"\"\""}
+        Equine Studio Anbernic Game
+        Multi-line docstring check!
+        ${"\"\"\""}
+        import json
+        import os
+        import pygame
+
+        class Horse:
+            def __init__(self, name: str, speed: int = 5) -> None:
+                self.name = name
+                self.speed = speed
+
+        class Racer(Horse):
+            def __init__(self, name: str) -> None:
+                super().__init__(name, 9)
+
+        def load_save(filename: str) -> dict:
+            if not os.path.exists(filename):
+                return {"gold": 0}
+            with open(filename, "r") as f:
+                return json.load(f)
+
+        def main() -> None:
+            pygame.init()
+            pygame.joystick.init()
+            joy = pygame.joystick.Joystick(0)
+            joy.init()
+            screen = pygame.display.set_mode((640, 480))
+            data = load_save("save.json")
+            racer = Racer("Comet")
+            squares = [x * x for x in range(1, 5) if x % 2 == 0]
+            double = lambda v: v * 2
+            screen.fill((12, 18, 28))
+            surf = pygame.Surface((40, 40))
+            rot = pygame.transform.rotate(surf, 45)
+            screen.blit(rot, (100, 100))
+            hat_ok = joy.get_hat(0) == [1, 0]
+            for ev in pygame.event.get():
+                if ev.type == pygame.JOYHATMOTION and ev.value == [1, 0]:
+                    hat_ok = True
+            font = pygame.font.SysFont(None, 20, bold=True)
+            txt = font.render(f"{racer.name}:{data['gold']:.0f}:{double(squares[0])}", True, (255, 255, 255))
+            screen.blit(txt, (20, 20))
+            pygame.display.flip()
+            print(f"STUDIO_OK:{hat_ok}:{joy.get_name()}")
+            return
+
+        if __name__ == "__main__":
+            main()
+        """.trimIndent()
+      )
+      val logs = mutableListOf<String>()
+      val py = PygameMiniRuntime(root, "Equine Studio/game.py") { _, msg -> logs.add(msg) }
+      py.onButtonEvent(SpButton.RIGHT, true)
+      py.runBlocking()
+      assertNull("Unexpected Python error: ${py.errorMessage}", py.errorMessage)
+      assertTrue(
+        "Expected STUDIO_OK log, got: $logs",
+        logs.any { it.contains("STUDIO_OK:True:Anbernic RG35XXSP") },
+      )
+    } finally {
+      root.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun shellParserExtractsSubfolderPyTargetWithSpaces() {
+    val sh =
+      """
+      #!/bin/bash
+      if [ ! -f "$(cd "$(dirname "$0")" 2>/dev/null && pwd)/Equine Studio/game.py" ]; then
+        echo "Missing"
+      fi
+      python3 "${'$'}HERE/Equine Studio/game.py"
+      """.trimIndent()
+    val targets = com.example.engine.AnbernicPackageParser.extractTargetPathsFromShell(sh, "Equine Studio")
+    assertTrue(targets.any { it.equals("Equine Studio/game.py", ignoreCase = true) })
+  }
 }

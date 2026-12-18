@@ -311,6 +311,35 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
+  fun importDirectoryFromUri(treeUri: android.net.Uri) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val result = repository.importDirectory(treeUri)
+      result
+        .onSuccess { importedList ->
+          val primary = importedList.firstOrNull()
+          val all = repository.loadAllApps()
+          val banner =
+            if (importedList.size > 1) {
+              "Installed ${importedList.size} apps to Virtual SD — running ${primary?.name}"
+            } else {
+              "Installed ${primary?.name ?: "app"} to Virtual SD (${primary?.type?.badge})"
+            }
+          _uiState.update { it.copy(apps = all, importMessage = banner) }
+          importedList.forEach { entry ->
+            appendLog(LogLevel.INFO, "SD Install: ${entry.name} -> ${entry.type.badge} (${entry.entryFile})")
+          }
+          if (primary != null) {
+            launchApp(primary, playBoot = true)
+          }
+        }
+        .onFailure { err ->
+          val msg = err.message ?: "Failed to install selected folder."
+          _uiState.update { it.copy(importMessage = "Folder install failed: $msg") }
+          appendLog(LogLevel.ERROR, "Folder install error: $msg")
+        }
+    }
+  }
+
   fun deleteApp(appId: String) {
     viewModelScope.launch(Dispatchers.IO) {
       val remaining = repository.deleteImportedApp(appId)

@@ -67,17 +67,46 @@ class AppLibraryRepository(private val context: Context) {
     val result = AnbernicPackageParser.importFromUri(context, uri)
     result.onSuccess { entry ->
       val current = loadImportedApps().toMutableList()
-      current.add(0, entry)
+      relinkOrReplaceEntries(current, listOf(entry))
       saveImportedApps(current)
     }
     return result
+  }
+
+  fun importDirectory(treeUri: Uri): Result<List<AnbernicAppEntry>> {
+    val result = AnbernicPackageParser.importFromDirectoryUri(context, treeUri)
+    result.onSuccess { entries ->
+      val current = loadImportedApps().toMutableList()
+      relinkOrReplaceEntries(current, entries)
+      saveImportedApps(current)
+    }
+    return result
+  }
+
+  private fun relinkOrReplaceEntries(
+    current: MutableList<AnbernicAppEntry>,
+    newEntries: List<AnbernicAppEntry>,
+  ) {
+    val newIds = newEntries.map { it.id }.toSet()
+    current.removeAll { it.id in newIds }
+    // If any previously imported standalone .sh now resolves against newly installed SD/zip files, upgrade it
+    val upgraded = current.map { existing ->
+      AnbernicPackageParser.tryResolveShellLauncher(context, existing) ?: existing
+    }
+    current.clear()
+    current.addAll(newEntries)
+    current.addAll(upgraded)
   }
 
   fun deleteImportedApp(appId: String): List<AnbernicAppEntry> {
     val current = loadImportedApps().toMutableList()
     val target = current.firstOrNull { it.id == appId }
     if (target != null && target.localDirPath.isNotBlank()) {
-      runCatching { File(target.localDirPath).deleteRecursively() }
+      val dir = File(target.localDirPath)
+      val virtualSdRoot = AnbernicPackageParser.getVirtualSdAppsDir(context)
+      if (dir.canonicalPath != virtualSdRoot.canonicalPath) {
+        runCatching { dir.deleteRecursively() }
+      }
     }
     current.removeAll { it.id == appId }
     saveImportedApps(current)

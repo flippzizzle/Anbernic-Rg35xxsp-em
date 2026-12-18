@@ -107,6 +107,19 @@ class ShellScriptRuntime(
       executeSingleLine(raw)
     }
 
+    val hints = AnbernicPackageParser.extractTargetPathsFromShell(scriptText)
+      .filter { it.contains('/') || it.endsWith(".py", true) || it.endsWith(".lua", true) }
+    if (hints.isNotEmpty() && outputLines.none { it.contains("Detected Anbernic launcher") }) {
+      val expected = hints.first()
+      val existsInAppDir = File(appDir, expected).exists()
+      if (!existsInAppDir) {
+        appendOut("")
+        appendOut("Launcher expects: $expected")
+        appendOut("Install the project folder via [Apps -> SD Folder]")
+        appendOut("or load a .zip containing $expected.")
+      }
+    }
+
     state =
       ShellScreenState(
         lines = outputLines.toList(),
@@ -117,6 +130,14 @@ class ShellScriptRuntime(
 
   private fun executeSingleLine(raw: String) {
     val line = raw.removePrefix("export ").trim()
+
+    // Skip raw bash control-flow syntax lines gracefully
+    if (line.startsWith("if ") || line == "then" || line == "fi" || line == "else" ||
+      line.startsWith("elif ") || line.startsWith("for ") || line == "do" || line == "done" ||
+      line.startsWith("while ") || line.startsWith("case ") || line == "esac"
+    ) {
+      return
+    }
 
     // Variable assignment VAR=value
     val assign = Regex("^([A-Za-z_][A-Za-z0-9_]*)=(.*)$").matchEntire(line)
