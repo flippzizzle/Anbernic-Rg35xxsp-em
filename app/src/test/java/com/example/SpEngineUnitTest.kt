@@ -272,4 +272,123 @@ class SpEngineUnitTest {
       dir.deleteRecursively()
     }
   }
+
+  @Test
+  fun pythonMultiModuleImportRealpathAndOpenWorkCleanly() {
+    val root = createTempDirectory("py_kitchen_test").toFile()
+    try {
+      val sub = File(root, "Lincolns_Kitchen").apply { mkdirs() }
+      File(sub, "data.json").writeText("""{"recipe": "Pancakes", "servings": 4}""")
+      File(sub, "notes.txt").writeText("line1\nline2\n")
+      File(sub, "main.py").writeText(
+        """
+        import os, sys, json, ctypes
+        from pathlib import Path
+
+        here = os.path.dirname(os.path.realpath(__file__))
+        with open(os.path.join(here, "data.json"), "r") as f:
+            data = json.load(f)
+
+        p = Path(__file__).resolve().parent / "notes.txt"
+        lines = []
+        with open(file=str(p), mode="r") as nf:
+            for ln in nf:
+                lines.append(ln.strip())
+
+        with open(str(p), "rb") as bf:
+            raw = bf.read()
+        head = raw[0:5]
+
+        print(f"KITCHEN_OK:{data['recipe']}:{len(lines)}:{head.decode('utf-8')}:{ctypes is not None}:{sys is not None}")
+        """.trimIndent()
+      )
+      val logs = mutableListOf<String>()
+      val py = PygameMiniRuntime(root, "Lincolns_Kitchen/main.py") { _, msg -> logs.add(msg) }
+      py.runBlocking()
+      assertNull("Unexpected Python error: ${py.errorMessage}", py.errorMessage)
+      assertTrue(
+        "Expected KITCHEN_OK log, got: $logs",
+        logs.any { it.contains("KITCHEN_OK:Pancakes:2:line1:True:True") },
+      )
+    } finally {
+      root.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun ctypesSdl2BridgeRendersPollsEventsAndLoadsTtf() {
+    val dir = createTempDirectory("py_sdl2_test").toFile()
+    try {
+      File(dir, "game.py").writeText(
+        """
+        import ctypes
+        import ctypes.util
+
+        sdl_path = ctypes.util.find_library("SDL2")
+        if not sdl_path:
+            raise RuntimeError("SDL2 unavailable")
+        sdl = ctypes.CDLL(sdl_path)
+        ttf = ctypes.CDLL(ctypes.util.find_library("SDL2_ttf"))
+
+        class SDL_Rect(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int), ("w", ctypes.c_int), ("h", ctypes.c_int)]
+
+        class SDL_Color(ctypes.Structure):
+            _fields_ = [("r", ctypes.c_uint8), ("g", ctypes.c_uint8), ("b", ctypes.c_uint8), ("a", ctypes.c_uint8)]
+
+        class SDL_Event(ctypes.Union):
+            _fields_ = [("type", ctypes.c_uint32), ("padding", ctypes.c_uint8 * 56)]
+
+        assert sdl.SDL_Init(0x00000020 | 0x00000200) == 0
+        win = sdl.SDL_CreateWindow(b"Test", 0, 0, 640, 480, 0)
+        ren = sdl.SDL_CreateRenderer(win, -1, 2)
+        sdl.SDL_RenderSetLogicalSize(ren, 640, 480)
+
+        sdl.SDL_SetRenderDrawColor(ren, 16, 24, 40, 255)
+        sdl.SDL_RenderClear(ren)
+
+        rect = SDL_Rect(20, 20, 100, 60)
+        sdl.SDL_SetRenderDrawColor(ren, 255, 120, 40, 255)
+        sdl.SDL_RenderFillRect(ren, ctypes.byref(rect))
+
+        pix = (ctypes.c_uint32 * (16 * 16))()
+        pix[0] = 0xFF00FF00
+        tex = sdl.SDL_CreateTexture(ren, 0, 1, 16, 16)
+        sdl.SDL_UpdateTexture(tex, None, pix, 16 * 4)
+        dst = SDL_Rect(150, 20, 32, 32)
+        sdl.SDL_RenderCopy(ren, tex, None, ctypes.byref(dst))
+
+        ttf.TTF_Init()
+        font = ttf.TTF_OpenFont(b"missing.ttf", 20)
+        w = ctypes.c_int(0)
+        h = ctypes.c_int(0)
+        ttf.TTF_SizeUTF8(font, b"Hello SP", ctypes.byref(w), ctypes.byref(h))
+        tsurf = ttf.TTF_RenderUTF8_Blended(font, b"Hello SP", SDL_Color(255, 255, 255, 255))
+        ttex = sdl.SDL_CreateTextureFromSurface(ren, tsurf)
+        sdl.SDL_RenderCopy(ren, ttex, None, ctypes.byref(SDL_Rect(20, 120, w.value, h.value)))
+        sdl.SDL_RenderPresent(ren)
+
+        ev = SDL_Event()
+        got_event = False
+        while sdl.SDL_PollEvent(ctypes.byref(ev)):
+            if ev.type != 0:
+                got_event = True
+
+        print(f"SDL2_OK:{w.value > 0}:{h.value > 0}:{got_event}:{sdl_path}")
+        """.trimIndent()
+      )
+      val logs = mutableListOf<String>()
+      val py = PygameMiniRuntime(dir, "game.py") { _, msg -> logs.add(msg) }
+      py.onButtonEvent(SpButton.A, true)
+      py.runBlocking()
+      assertNull("Unexpected Python error: ${py.errorMessage}", py.errorMessage)
+      assertTrue(
+        "Expected SDL2_OK log, got: $logs",
+        logs.any { it.contains("SDL2_OK:True:True:True:libSDL2-2.0.so.0") },
+      )
+      assertEquals(640, py.getDisplayBitmap().width)
+    } finally {
+      dir.deleteRecursively()
+    }
+  }
 }

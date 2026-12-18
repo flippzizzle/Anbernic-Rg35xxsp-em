@@ -263,7 +263,7 @@ class PygameMiniRuntime(
   private class PyRaiseException(val excName: String, val pyError: Any?) :
     RuntimeException("$excName: $pyError")
 
-  private class PyEnv(val parent: PyEnv?) {
+  internal class PyEnv(val parent: PyEnv?) {
     val vars = mutableMapOf<String, Any?>()
     fun get(name: String): Any? {
       if (vars.containsKey(name)) return vars[name]
@@ -280,11 +280,11 @@ class PygameMiniRuntime(
     }
   }
 
-  private fun interface PyCallable {
+  internal fun interface PyCallable {
     fun call(args: List<Any?>, kwargs: Map<String, Any?>): Any?
   }
 
-  private class PyClass(
+  internal class PyClass(
     val name: String,
     val bases: List<PyClass>,
     val env: PyEnv,
@@ -300,13 +300,16 @@ class PygameMiniRuntime(
 
     override fun call(args: List<Any?>, kwargs: Map<String, Any?>): Any? {
       val inst = PyObject(name, mutableMapOf(), pyClass = this)
+      if (PyCtypesSdl2.isCtypesStructClass(this)) {
+        PyCtypesSdl2.initCtypesStructFields(this, inst, args, kwargs)
+      }
       val initFn = inst.lookupAttr("__init__") as? PyCallable
       initFn?.call(args, kwargs)
       return inst
     }
   }
 
-  private class PyObject(
+  internal class PyObject(
     val typeName: String,
     val fields: MutableMap<String, Any?> = mutableMapOf(),
     val pyClass: PyClass? = null,
@@ -328,7 +331,7 @@ class PygameMiniRuntime(
   private data class PyClassMethod(val fn: PyCallable)
   private data class PyProperty(val fn: PyCallable)
 
-  private class PySurface(val width: Int, val height: Int) {
+  internal class PySurface(val width: Int, val height: Int) {
     val bitmap: Bitmap =
       Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
     val canvas: Canvas = Canvas(bitmap)
@@ -336,29 +339,42 @@ class PygameMiniRuntime(
     var colorKey: Int? = null
   }
 
-  private class PyRect(var x: Float, var y: Float, var w: Float, var h: Float)
+  internal class PyRect(var x: Float, var y: Float, var w: Float, var h: Float)
 
   private class PyFileHandle(
-    private val file: File,
+    private val file: File?,
     private val mode: String,
   ) {
     var closed = false
+    private val isBinary = "b" in mode
 
-    fun read(): String {
-      if (closed) return ""
-      return if (file.exists()) file.readText() else ""
+    fun read(limit: Int? = null): Any {
+      if (closed || file == null || !file.exists()) return if (isBinary) ByteArray(0) else ""
+      return if (isBinary) {
+        val bytes = file.readBytes()
+        if (limit != null && limit >= 0 && limit < bytes.size) bytes.copyOf(limit) else bytes
+      } else {
+        val txt = file.readText()
+        if (limit != null && limit >= 0 && limit < txt.length) txt.substring(0, limit) else txt
+      }
     }
 
     fun readlines(): MutableList<Any?> {
-      if (closed || !file.exists()) return mutableListOf()
+      if (closed || file == null || !file.exists()) return mutableListOf()
       return file.readLines().map { "$it\n" as Any? }.toMutableList()
     }
 
-    fun write(text: String): Int {
-      if (closed) return 0
+    fun write(data: Any?): Int {
+      if (closed || file == null) return 0
       file.parentFile?.mkdirs()
-      if ("a" in mode) file.appendText(text) else file.writeText(text)
-      return text.length
+      return if (isBinary && data is ByteArray) {
+        if ("a" in mode) file.appendBytes(data) else file.writeBytes(data)
+        data.size
+      } else {
+        val text = data?.toString() ?: ""
+        if ("a" in mode) file.appendText(text) else file.writeText(text)
+        text.length
+      }
     }
 
     fun close() {
@@ -580,10 +596,17 @@ class PygameMiniRuntime(
       PyObject("super", mutableMapOf("__super_self__" to curSelf, "__super_cls__" to curCls))
     })
     env.setLocal("open", PyCallable { args, kwargs ->
-      val rawPath = pyStr(args.getOrNull(0))
+      val pathArg = args.firstOrNull() ?: kwargs["file"]
       val mode = args.getOrNull(1)?.let { pyStr(it) } ?: kwargs["mode"]?.let { pyStr(it) } ?: "r"
+      val rawPath = if (pathArg == null) "" else pyStr(pathArg)
+      if (rawPath == "/dev/null") {
+        return@PyCallable buildPyFileObject(PyFileHandle(null, mode))
+      }
+      if (pathArg == null || rawPath.isBlank()) {
+        throw PyRaiseException("FileNotFoundError", "No such file: ${pyStr(pathArg)}")
+      }
       val resolved = resolveSafeFile(rawPath, dirRoot)
-        ?: error("Access denied to path: $rawPath")
+        ?: throw PyRaiseException("FileNotFoundError", "No such file: $rawPath")
       if ("w" !in mode && "a" !in mode && "+" !in mode && !resolved.exists()) {
         throw PyRaiseException("FileNotFoundError", "No such file: $rawPath")
       }
@@ -591,8 +614,66 @@ class PygameMiniRuntime(
       buildPyFileObject(handle)
     })
 
+    // Additional essential Python builtins
+    env.setLocal("next", PyCallable { args, _ ->
+      val items = toIterableList(args.firstOrNull())
+      if (items.isNotEmpty()) items.first() else args.getOrNull(1)
+    })
+    env.setLocal("iter", PyCallable { args, _ -> toIterableList(args.firstOrNull()).toMutableList() })
+    env.setLocal("bytes", PyCallable { args, _ ->
+      when (val v = args.firstOrNull()) {
+        null -> ByteArray(0)
+        is ByteArray -> v.copyOf()
+        is Number -> ByteArray(v.toInt().coerceIn(0, 16_000_000))
+        is String -> v.toByteArray(Charsets.UTF_8)
+        is List<*> -> ByteArray(v.size) { toInt(v[it]).toByte() }
+        else -> pyStr(v).toByteArray(Charsets.UTF_8)
+      }
+    })
+    env.setLocal("bytearray", PyCallable { args, _ ->
+      when (val v = args.firstOrNull()) {
+        null -> ByteArray(0)
+        is ByteArray -> v.copyOf()
+        is Number -> ByteArray(v.toInt().coerceIn(0, 16_000_000))
+        is String -> v.toByteArray(Charsets.UTF_8)
+        is List<*> -> ByteArray(v.size) { toInt(v[it]).toByte() }
+        else -> ByteArray(0)
+      }
+    })
+    env.setLocal("memoryview", PyCallable { args, _ -> args.firstOrNull() })
+    env.setLocal("id", PyCallable { args, _ -> System.identityHashCode(args.firstOrNull()) })
+    env.setLocal("hash", PyCallable { args, _ -> args.firstOrNull()?.hashCode() ?: 0 })
+    env.setLocal("repr", PyCallable { args, _ -> pyStr(args.firstOrNull()) })
+    env.setLocal("divmod", PyCallable { args, _ ->
+      val a = toInt(args.getOrNull(0)); val b = toInt(args.getOrNull(1)).takeIf { it != 0 } ?: 1
+      mutableListOf<Any?>(Math.floorDiv(a, b), Math.floorMod(a, b))
+    })
+    env.setLocal("bin", PyCallable { args, _ -> "0b" + toInt(args.firstOrNull()).toString(2) })
+    env.setLocal("oct", PyCallable { args, _ -> "0o" + toInt(args.firstOrNull()).toString(8) })
+    env.setLocal("object", PyClass("object", emptyList(), PyEnv(null)))
+    env.setLocal("issubclass", PyCallable { args, _ ->
+      val sub = args.getOrNull(0) as? PyClass
+      val sup = args.getOrNull(1) as? PyClass
+      if (sub == null || sup == null) false
+      else {
+        var found = false
+        val q = ArrayDeque<PyClass>().apply { addLast(sub) }
+        while (q.isNotEmpty()) {
+          val cur = q.removeFirst()
+          if (cur === sup) { found = true; break }
+          q.addAll(cur.bases)
+        }
+        found
+      }
+    })
+    env.setLocal("vars", PyCallable { args, _ -> (args.firstOrNull() as? PyObject)?.fields ?: env.vars })
+    env.setLocal("dir", PyCallable { args, _ -> (args.firstOrNull() as? PyObject)?.fields?.keys?.toMutableList() ?: env.vars.keys.toMutableList() })
+    env.setLocal("globals", PyCallable { _, _ -> env.vars })
+    env.setLocal("locals", PyCallable { _, _ -> activeCallEnvs.lastOrNull()?.vars ?: env.vars })
+    env.setLocal("input", PyCallable { _, _ -> "" })
+
     // Built-in Exception & Decorator helpers
-    for (excName in listOf("Exception", "ValueError", "TypeError", "KeyError", "IndexError", "FileNotFoundError", "RuntimeError", "OSError")) {
+    for (excName in listOf("Exception", "BaseException", "ValueError", "TypeError", "KeyError", "IndexError", "AttributeError", "ImportError", "ModuleNotFoundError", "FileNotFoundError", "RuntimeError", "OSError", "ZeroDivisionError", "StopIteration", "NameError")) {
       env.setLocal(excName, PyCallable { args, _ -> pyStr(args.firstOrNull() ?: excName) })
     }
     env.setLocal("staticmethod", PyCallable { args, _ ->
@@ -622,6 +703,41 @@ class PygameMiniRuntime(
     modules["collections"] = buildCollectionsModule()
     modules["dataclasses"] = PyObject("module", mutableMapOf("dataclass" to env.get("dataclass"), "field" to PyCallable { _, kw -> kw["default"] }))
     modules["typing"] = buildTypingModule()
+    modules.putAll(buildExtraStdlibModules(dirRoot))
+
+    // Native Anbernic ctypes + SDL2 / TTF / IMG / Mix bridge
+    val sdlModules = PyCtypesSdl2.buildModules(
+      runtime = this,
+      dirRoot = dirRoot,
+      resolveFile = { p, b -> resolveSafeFile(p, b) },
+      toInt = { toInt(it) },
+      toDouble = { toDouble(it) },
+      pyStr = { pyStr(it) },
+      isTruthy = { isTruthy(it) },
+      toIterableList = { toIterableList(it) },
+      onPresent = { surf ->
+        hasDisplayInit = true
+        if (surf.width == displaySurface.width && surf.height == displaySurface.height) {
+          copySurfaceToFront(surf)
+        } else {
+          synchronized(frontBitmap) {
+            val c = Canvas(frontBitmap)
+            c.drawColor(Color.BLACK)
+            val dst = RectF(0f, 0f, frontBitmap.width.toFloat(), frontBitmap.height.toFloat())
+            c.drawBitmap(surf.bitmap, null, dst, Paint(Paint.FILTER_BITMAP_FLAG))
+          }
+        }
+      },
+      isRunning = { isRunning },
+      stopSignal = { throw StopSignal() },
+      pollHardwareEvent = { eventQueue.poll() },
+      getTicksMs = { System.currentTimeMillis() - startMs },
+      getHatVector = { computeHatVector() },
+      isButtonDown = { btn -> isKeyDown(spButtonToPyKeyCode(btn)) },
+      onLog = onLog,
+    )
+    modules.putAll(sdlModules)
+
     val pygameMod = buildPygameModule(dirRoot)
     modules["pygame"] = pygameMod
     modules["pygame.locals"] = pygameMod
@@ -635,14 +751,17 @@ class PygameMiniRuntime(
   private fun buildPyFileObject(handle: PyFileHandle): PyObject {
     lateinit var fileObj: PyObject
     fileObj = PyObject("TextIOWrapper", mutableMapOf(
-      "read" to PyCallable { _, _ -> handle.read() },
+      "read" to PyCallable { a, _ -> handle.read(a.firstOrNull()?.let { toInt(it) }) },
       "readline" to PyCallable { _, _ -> handle.readlines().firstOrNull() ?: "" },
       "readlines" to PyCallable { _, _ -> handle.readlines() },
-      "write" to PyCallable { a, _ -> handle.write(pyStr(a.firstOrNull())) },
+      "write" to PyCallable { a, _ -> handle.write(a.firstOrNull()) },
       "writelines" to PyCallable { a, _ ->
-        toIterableList(a.firstOrNull()).forEach { handle.write(pyStr(it)) }
+        toIterableList(a.firstOrNull()).forEach { handle.write(it) }
         null
       },
+      "flush" to PyCallable { _, _ -> null },
+      "seek" to PyCallable { _, _ -> 0 },
+      "tell" to PyCallable { _, _ -> 0 },
       "close" to PyCallable { _, _ -> handle.close(); null },
       "__enter__" to PyCallable { _, _ -> fileObj },
       "__exit__" to PyCallable { _, _ -> handle.close(); false },
@@ -769,40 +888,383 @@ class PygameMiniRuntime(
   private fun buildOsModule(dirRoot: File): PyObject {
     val pathObj = PyObject("module", mutableMapOf(
       "join" to PyCallable { a, _ ->
-        a.map { pyStr(it) }.filter { it.isNotEmpty() }.joinToString("/") { it.trimEnd('/') }
+        var acc = ""
+        for (raw in a) {
+          val part = pyStr(raw)
+          if (part.isEmpty()) continue
+          acc =
+            when {
+              part.startsWith("/") -> part
+              acc.isEmpty() -> part
+              acc.endsWith("/") -> acc + part
+              else -> "$acc/$part"
+            }
+        }
+        acc
       },
-      "exists" to PyCallable { a, _ -> resolveSafeFile(pyStr(a[0]), dirRoot)?.exists() == true },
-      "isfile" to PyCallable { a, _ -> resolveSafeFile(pyStr(a[0]), dirRoot)?.isFile == true },
-      "isdir" to PyCallable { a, _ -> resolveSafeFile(pyStr(a[0]), dirRoot)?.isDirectory == true },
-      "dirname" to PyCallable { a, _ -> File(pyStr(a[0])).parent ?: "" },
-      "basename" to PyCallable { a, _ -> File(pyStr(a[0])).name },
-      "abspath" to PyCallable { a, _ -> (resolveSafeFile(pyStr(a[0]), dirRoot) ?: dirRoot).absolutePath },
+      "exists" to PyCallable { a, _ -> resolveSafeFile(pyStr(a.firstOrNull()), dirRoot)?.exists() == true },
+      "isfile" to PyCallable { a, _ -> resolveSafeFile(pyStr(a.firstOrNull()), dirRoot)?.isFile == true },
+      "isdir" to PyCallable { a, _ -> resolveSafeFile(pyStr(a.firstOrNull()), dirRoot)?.isDirectory == true },
+      "isabs" to PyCallable { a, _ -> pyStr(a.firstOrNull()).startsWith("/") },
+      "dirname" to PyCallable { a, _ -> File(pyStr(a.firstOrNull())).parent ?: "" },
+      "basename" to PyCallable { a, _ -> File(pyStr(a.firstOrNull())).name },
+      "abspath" to PyCallable { a, _ -> (resolveSafeFile(pyStr(a.firstOrNull()), dirRoot) ?: dirRoot).absolutePath },
+      "realpath" to PyCallable { a, _ -> (resolveSafeFile(pyStr(a.firstOrNull()), dirRoot) ?: dirRoot).canonicalPath },
+      "normpath" to PyCallable { a, _ -> File(pyStr(a.firstOrNull())).normalize().path },
+      "expanduser" to PyCallable { a, _ ->
+        val p = pyStr(a.firstOrNull())
+        if (p == "~") dirRoot.absolutePath else if (p.startsWith("~/")) "${dirRoot.absolutePath}/${p.drop(2)}" else p
+      },
+      "getsize" to PyCallable { a, _ -> resolveSafeFile(pyStr(a.firstOrNull()), dirRoot)?.length()?.toInt() ?: 0 },
+      "getmtime" to PyCallable { a, _ -> (resolveSafeFile(pyStr(a.firstOrNull()), dirRoot)?.lastModified() ?: 0L) / 1000.0 },
+      "split" to PyCallable { a, _ ->
+        val f = File(pyStr(a.firstOrNull()))
+        mutableListOf<Any?>(f.parent ?: "", f.name)
+      },
       "splitext" to PyCallable { a, _ ->
-        val p = pyStr(a[0])
+        val p = pyStr(a.firstOrNull())
         val dot = p.lastIndexOf('.')
         val slash = p.lastIndexOf('/')
         if (dot > slash) mutableListOf<Any?>(p.substring(0, dot), p.substring(dot))
         else mutableListOf<Any?>(p, "")
       },
+      "relpath" to PyCallable { a, _ ->
+        val target = resolveSafeFile(pyStr(a.getOrNull(0)), dirRoot) ?: dirRoot
+        val start = a.getOrNull(1)?.let { resolveSafeFile(pyStr(it), dirRoot) } ?: dirRoot
+        runCatching { target.relativeTo(start).path }.getOrDefault(target.name)
+      },
     ))
     return PyObject("module", mutableMapOf(
       "path" to pathObj,
       "getcwd" to PyCallable { _, _ -> dirRoot.absolutePath },
+      "chdir" to PyCallable { _, _ -> null },
       "listdir" to PyCallable { a, _ ->
         val target = a.firstOrNull()?.let { resolveSafeFile(pyStr(it), dirRoot) } ?: dirRoot
         (target.list()?.toList() ?: emptyList()).map { it as Any? }.toMutableList()
       },
       "makedirs" to PyCallable { a, _ ->
-        resolveSafeFile(pyStr(a[0]), dirRoot)?.mkdirs()
+        resolveSafeFile(pyStr(a.firstOrNull()), dirRoot)?.mkdirs()
+        null
+      },
+      "mkdir" to PyCallable { a, _ ->
+        resolveSafeFile(pyStr(a.firstOrNull()), dirRoot)?.mkdirs()
         null
       },
       "remove" to PyCallable { a, _ ->
-        resolveSafeFile(pyStr(a[0]), dirRoot)?.delete()
+        resolveSafeFile(pyStr(a.firstOrNull()), dirRoot)?.delete()
         null
+      },
+      "unlink" to PyCallable { a, _ ->
+        resolveSafeFile(pyStr(a.firstOrNull()), dirRoot)?.delete()
+        null
+      },
+      "replace" to PyCallable { a, _ ->
+        val src = resolveSafeFile(pyStr(a.getOrNull(0)), dirRoot)
+        val dst = resolveSafeFile(pyStr(a.getOrNull(1)), dirRoot)
+        if (src != null && dst != null && src.exists()) src.renameTo(dst)
+        null
+      },
+      "rename" to PyCallable { a, _ ->
+        val src = resolveSafeFile(pyStr(a.getOrNull(0)), dirRoot)
+        val dst = resolveSafeFile(pyStr(a.getOrNull(1)), dirRoot)
+        if (src != null && dst != null && src.exists()) src.renameTo(dst)
+        null
+      },
+      "getenv" to PyCallable { a, _ ->
+        val key = pyStr(a.firstOrNull())
+        when (key) {
+          "HOME" -> dirRoot.absolutePath
+          "SDL_VIDEODRIVER" -> "android"
+          else -> a.getOrNull(1)
+        }
       },
       "environ" to mutableMapOf<Any?, Any?>("SDL_VIDEODRIVER" to "android", "HOME" to dirRoot.absolutePath),
       "sep" to "/",
+      "linesep" to "\n",
+      "devnull" to "/dev/null",
+      "name" to "posix",
     ))
+  }
+
+  private fun buildExtraStdlibModules(dirRoot: File): Map<String, PyObject> {
+    val structMod = PyObject("module", mutableMapOf(
+      "pack" to PyCallable { a, _ ->
+        val fmt = pyStr(a.firstOrNull()).trimStart('<', '>', '=', '!', '@')
+        val vals = a.drop(1)
+        val out = java.io.ByteArrayOutputStream()
+        val bo = if (pyStr(a.firstOrNull()).startsWith(">")) java.nio.ByteOrder.BIG_ENDIAN else java.nio.ByteOrder.LITTLE_ENDIAN
+        var idx = 0
+        for (c in fmt) {
+          when (c) {
+            'i', 'I', 'l', 'L' -> out.write(java.nio.ByteBuffer.allocate(4).order(bo).putInt(toInt(vals.getOrNull(idx++))).array())
+            'h', 'H' -> out.write(java.nio.ByteBuffer.allocate(2).order(bo).putShort(toInt(vals.getOrNull(idx++)).toShort()).array())
+            'b', 'B', '?' -> out.write(byteArrayOf(toInt(vals.getOrNull(idx++)).toByte()))
+            'f' -> out.write(java.nio.ByteBuffer.allocate(4).order(bo).putFloat(toDouble(vals.getOrNull(idx++)).toFloat()).array())
+            'd' -> out.write(java.nio.ByteBuffer.allocate(8).order(bo).putDouble(toDouble(vals.getOrNull(idx++))).array())
+          }
+        }
+        out.toByteArray()
+      },
+      "unpack" to PyCallable { a, _ ->
+        val rawFmt = pyStr(a.getOrNull(0))
+        val bo = if (rawFmt.startsWith(">")) java.nio.ByteOrder.BIG_ENDIAN else java.nio.ByteOrder.LITTLE_ENDIAN
+        val fmt = rawFmt.trimStart('<', '>', '=', '!', '@')
+        val bytes = when (val b = a.getOrNull(1)) {
+          is ByteArray -> b
+          is String -> b.toByteArray(Charsets.ISO_8859_1)
+          else -> ByteArray(0)
+        }
+        val bb = java.nio.ByteBuffer.wrap(bytes).order(bo)
+        val res = mutableListOf<Any?>()
+        for (c in fmt) {
+          when (c) {
+            'i', 'l' -> if (bb.remaining() >= 4) res.add(bb.int)
+            'I', 'L' -> if (bb.remaining() >= 4) res.add(bb.int)
+            'h', 'H' -> if (bb.remaining() >= 2) res.add(bb.short.toInt())
+            'b', 'B' -> if (bb.remaining() >= 1) res.add(bb.get().toInt() and 0xFF)
+            'f' -> if (bb.remaining() >= 4) res.add(bb.float.toDouble())
+            'd' -> if (bb.remaining() >= 8) res.add(bb.double)
+          }
+        }
+        res
+      },
+      "unpack_from" to PyCallable { a, _ ->
+        val rawFmt = pyStr(a.getOrNull(0))
+        val bo = if (rawFmt.startsWith(">")) java.nio.ByteOrder.BIG_ENDIAN else java.nio.ByteOrder.LITTLE_ENDIAN
+        val fmt = rawFmt.trimStart('<', '>', '=', '!', '@')
+        val bytes = when (val b = a.getOrNull(1)) {
+          is ByteArray -> b
+          is String -> b.toByteArray(Charsets.ISO_8859_1)
+          else -> ByteArray(0)
+        }
+        val off = toInt(a.getOrNull(2)).coerceIn(0, bytes.size)
+        val bb = java.nio.ByteBuffer.wrap(bytes, off, bytes.size - off).order(bo)
+        val res = mutableListOf<Any?>()
+        for (c in fmt) {
+          when (c) {
+            'i', 'I', 'l', 'L' -> if (bb.remaining() >= 4) res.add(bb.int)
+            'h', 'H' -> if (bb.remaining() >= 2) res.add(bb.short.toInt())
+            'b', 'B' -> if (bb.remaining() >= 1) res.add(bb.get().toInt() and 0xFF)
+            'f' -> if (bb.remaining() >= 4) res.add(bb.float.toDouble())
+            'd' -> if (bb.remaining() >= 8) res.add(bb.double)
+          }
+        }
+        res
+      },
+      "calcsize" to PyCallable { a, _ ->
+        val fmt = pyStr(a.firstOrNull()).trimStart('<', '>', '=', '!', '@')
+        fmt.sumOf {
+          when (it) {
+            'i', 'I', 'l', 'L', 'f' -> 4
+            'h', 'H' -> 2
+            'd', 'q', 'Q' -> 8
+            'b', 'B', 'c', 's', '?' -> 1
+            else -> 0
+          }
+        }
+      },
+    ))
+    val noopObj = PyObject("stub")
+    val noopFn = PyCallable { _, _ -> null }
+    val arrayMod = PyObject("module", mutableMapOf(
+      "array" to PyCallable { a, _ ->
+        val init = a.getOrNull(1)
+        if (init is List<*>) init.toMutableList() else mutableListOf<Any?>()
+      },
+    ))
+    val globMod = PyObject("module", mutableMapOf(
+      "glob" to PyCallable { a, _ ->
+        val pat = pyStr(a.firstOrNull()).replace("*", ".*").replace("?", ".")
+        val regex = Regex(pat.substringAfterLast('/'))
+        val base = File(pat.substringBeforeLast('/', "").ifBlank { dirRoot.absolutePath })
+        val resolved = resolveSafeFile(base.path, dirRoot) ?: dirRoot
+        resolved.listFiles()?.filter { regex.matches(it.name) }?.map { it.absolutePath as Any? }?.toMutableList()
+          ?: mutableListOf<Any?>()
+      },
+    ))
+    val functoolsMod = PyObject("module", mutableMapOf(
+      "lru_cache" to PyCallable { _, _ -> PyCallable { a, _ -> a.firstOrNull() } },
+      "wraps" to PyCallable { _, _ -> PyCallable { a, _ -> a.firstOrNull() } },
+      "partial" to PyCallable { a, kw ->
+        val fn = a.firstOrNull() as? PyCallable
+        val bound = a.drop(1)
+        PyCallable { rest, rkw -> fn?.call(bound + rest, kw + rkw) }
+      },
+      "reduce" to PyCallable { a, _ ->
+        val fn = a.getOrNull(0) as? PyCallable
+        val items = toIterableList(a.getOrNull(1))
+        if (items.isEmpty() || fn == null) a.getOrNull(2)
+        else {
+          var acc = a.getOrNull(2) ?: items.first()
+          val startIdx = if (a.size >= 3) 0 else 1
+          for (i in startIdx until items.size) acc = fn.call(listOf(acc, items[i]), emptyMap())
+          acc
+        }
+      },
+    ))
+    val enumClass = PyClass("Enum", emptyList(), PyEnv(null))
+    val platformMod = PyObject("module", mutableMapOf(
+      "system" to PyCallable { _, _ -> "Linux" },
+      "machine" to PyCallable { _, _ -> "aarch64" },
+      "release" to PyCallable { _, _ -> "4.9.170" },
+      "python_version" to PyCallable { _, _ -> "3.11.0" },
+    ))
+    val base64Mod = PyObject("module", mutableMapOf(
+      "b64encode" to PyCallable { a, _ ->
+        val bytes = (a.firstOrNull() as? ByteArray) ?: pyStr(a.firstOrNull()).toByteArray()
+        android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP).toByteArray()
+      },
+      "b64decode" to PyCallable { a, _ ->
+        val s = (a.firstOrNull() as? ByteArray)?.let { String(it) } ?: pyStr(a.firstOrNull())
+        android.util.Base64.decode(s, android.util.Base64.DEFAULT)
+      },
+    ))
+    val textwrapMod = PyObject("module", mutableMapOf(
+      "wrap" to PyCallable { a, _ ->
+        val text = pyStr(a.getOrNull(0))
+        val width = toInt(a.getOrNull(1) ?: 70).coerceAtLeast(1)
+        val out = mutableListOf<Any?>()
+        var cur = ""
+        for (word in text.split(Regex("\\s+"))) {
+          if (cur.isEmpty()) cur = word
+          else if (cur.length + 1 + word.length <= width) cur += " $word"
+          else { out.add(cur); cur = word }
+        }
+        if (cur.isNotEmpty()) out.add(cur)
+        out
+      },
+    ))
+    val contextlibMod = PyObject("module", mutableMapOf(
+      "contextmanager" to PyCallable { a, _ -> a.firstOrNull() },
+      "suppress" to PyCallable { _, _ ->
+        PyObject("suppress", mutableMapOf("__enter__" to noopFn, "__exit__" to PyCallable { _, _ -> true }))
+      },
+    ))
+    val loggingMod = PyObject("module", mutableMapOf(
+      "basicConfig" to noopFn,
+      "getLogger" to PyCallable { _, _ ->
+        PyObject("Logger", mutableMapOf("info" to noopFn, "warning" to noopFn, "error" to noopFn, "debug" to noopFn))
+      },
+      "info" to noopFn, "warning" to noopFn, "error" to noopFn, "debug" to noopFn,
+      "INFO" to 20, "DEBUG" to 10, "WARNING" to 30, "ERROR" to 40,
+    ))
+    val ioMod = PyObject("module", mutableMapOf(
+      "StringIO" to PyCallable { a, _ ->
+        val sb = StringBuilder(pyStr(a.firstOrNull() ?: ""))
+        PyObject("StringIO", mutableMapOf(
+          "write" to PyCallable { w, _ -> val s = pyStr(w.firstOrNull()); sb.append(s); s.length },
+          "getvalue" to PyCallable { _, _ -> sb.toString() },
+          "read" to PyCallable { _, _ -> sb.toString() },
+          "close" to noopFn,
+        ))
+      },
+      "BytesIO" to PyCallable { a, _ ->
+        val baos = java.io.ByteArrayOutputStream()
+        (a.firstOrNull() as? ByteArray)?.let { baos.write(it) }
+        PyObject("BytesIO", mutableMapOf(
+          "write" to PyCallable { w, _ ->
+            val bytes = (w.firstOrNull() as? ByteArray) ?: pyStr(w.firstOrNull()).toByteArray()
+            baos.write(bytes); bytes.size
+          },
+          "getvalue" to PyCallable { _, _ -> baos.toByteArray() },
+          "read" to PyCallable { _, _ -> baos.toByteArray() },
+          "close" to noopFn,
+        ))
+      },
+    ))
+    val itertoolsMod = PyObject("module", mutableMapOf(
+      "chain" to PyCallable { a, _ -> a.flatMap { toIterableList(it) }.toMutableList() },
+      "product" to PyCallable { a, _ ->
+        var acc = mutableListOf<MutableList<Any?>>(mutableListOf())
+        for (seq in a) {
+          val next = mutableListOf<MutableList<Any?>>()
+          for (prefix in acc) for (item in toIterableList(seq)) next.add((prefix + item).toMutableList())
+          acc = next
+        }
+        acc.map { it as Any? }.toMutableList()
+      },
+      "islice" to PyCallable { a, _ ->
+        val items = toIterableList(a.getOrNull(0))
+        val stop = toInt(a.getOrNull(1) ?: items.size).coerceIn(0, items.size)
+        items.take(stop).toMutableList()
+      },
+    ))
+    val stringMod = PyObject("module", mutableMapOf(
+      "ascii_lowercase" to "abcdefghijklmnopqrstuvwxyz",
+      "ascii_uppercase" to "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "ascii_letters" to "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "digits" to "0123456789",
+      "whitespace" to " \t\n\r",
+    ))
+    val tracebackMod = PyObject("module", mutableMapOf("format_exc" to PyCallable { _, _ -> "" }, "print_exc" to noopFn))
+    val atexitMod = PyObject("module", mutableMapOf("register" to noopFn))
+    val gcMod = PyObject("module", mutableMapOf("collect" to noopFn))
+    val signalMod = PyObject("module", mutableMapOf("signal" to noopFn, "SIGINT" to 2, "SIGTERM" to 15, "SIG_IGN" to 1, "SIG_DFL" to 0))
+    val warningsMod = PyObject("module", mutableMapOf("filterwarnings" to noopFn, "warn" to noopFn))
+    val shutilMod = PyObject("module", mutableMapOf(
+      "copy" to noopFn, "copy2" to noopFn, "rmtree" to noopFn,
+      "which" to PyCallable { _, _ -> null },
+    ))
+    val codecsMod = PyObject("module", mutableMapOf("open" to noopFn))
+    val abcMod = PyObject("module", mutableMapOf("ABC" to PyClass("ABC", emptyList(), PyEnv(null)), "abstractmethod" to PyCallable { a, _ -> a.firstOrNull() }))
+    val threadingMod = PyObject("module", mutableMapOf(
+      "Lock" to PyCallable { _, _ -> PyObject("Lock", mutableMapOf("acquire" to noopFn, "release" to noopFn, "__enter__" to noopFn, "__exit__" to noopFn)) },
+      "Event" to PyCallable { _, _ -> PyObject("Event", mutableMapOf("set" to noopFn, "clear" to noopFn, "is_set" to PyCallable { _, _ -> false }, "wait" to PyCallable { _, _ -> false })) },
+    ))
+    val subprocessMod = PyObject("module", mutableMapOf(
+      "run" to PyCallable { _, _ -> PyObject("CompletedProcess", mutableMapOf("returncode" to 0, "stdout" to "", "stderr" to "")) },
+      "check_output" to PyCallable { _, _ -> ByteArray(0) },
+      "Popen" to PyCallable { _, _ -> noopObj },
+      "PIPE" to -1, "DEVNULL" to -3,
+    ))
+    val bisectMod = PyObject("module", mutableMapOf(
+      "bisect_left" to PyCallable { a, _ ->
+        val list = toIterableList(a.getOrNull(0)); val x = toDouble(a.getOrNull(1))
+        list.indexOfFirst { toDouble(it) >= x }.let { if (it < 0) list.size else it }
+      },
+      "bisect_right" to PyCallable { a, _ ->
+        val list = toIterableList(a.getOrNull(0)); val x = toDouble(a.getOrNull(1))
+        list.indexOfFirst { toDouble(it) > x }.let { if (it < 0) list.size else it }
+      },
+    ))
+    val operatorMod = PyObject("module", mutableMapOf(
+      "itemgetter" to PyCallable { a, _ ->
+        val idx = a.firstOrNull()
+        PyCallable { objArgs, _ -> evalIndex(objArgs.firstOrNull(), idx) }
+      },
+      "attrgetter" to PyCallable { a, _ ->
+        val attr = pyStr(a.firstOrNull())
+        PyCallable { objArgs, _ -> evalAttr(objArgs.firstOrNull(), attr) }
+      },
+    ))
+
+    return mapOf(
+      "struct" to structMod,
+      "array" to arrayMod,
+      "glob" to globMod,
+      "functools" to functoolsMod,
+      "itertools" to itertoolsMod,
+      "enum" to PyObject("module", mutableMapOf("Enum" to enumClass, "IntEnum" to enumClass, "auto" to PyCallable { _, _ -> 0 })),
+      "platform" to platformMod,
+      "base64" to base64Mod,
+      "textwrap" to textwrapMod,
+      "contextlib" to contextlibMod,
+      "logging" to loggingMod,
+      "io" to ioMod,
+      "string" to stringMod,
+      "traceback" to tracebackMod,
+      "atexit" to atexitMod,
+      "gc" to gcMod,
+      "signal" to signalMod,
+      "warnings" to warningsMod,
+      "shutil" to shutilMod,
+      "codecs" to codecsMod,
+      "abc" to abcMod,
+      "threading" to threadingMod,
+      "subprocess" to subprocessMod,
+      "bisect" to bisectMod,
+      "operator" to operatorMod,
+    )
   }
 
   private fun buildJsonModule() = PyObject("module", mutableMapOf(
@@ -811,7 +1273,8 @@ class PygameMiniRuntime(
     "load" to PyCallable { a, _ ->
       val fObj = a.firstOrNull() as? PyObject
       val handle = fObj?.fields?.get("__raw__") as? PyFileHandle
-      jsonStringToPy(handle?.read() ?: "{}")
+      val raw = handle?.read()
+      jsonStringToPy(if (raw is ByteArray) String(raw, Charsets.UTF_8) else raw?.toString() ?: "{}")
     },
     "dump" to PyCallable { a, _ ->
       val data = a.getOrNull(0)
@@ -825,40 +1288,49 @@ class PygameMiniRuntime(
   private fun buildPathlibModule(dirRoot: File): PyObject {
     fun makePath(raw: String): PyObject {
       val resolved = resolveSafeFile(raw, dirRoot) ?: File(dirRoot, raw)
-      return PyObject("Path", mutableMapOf(
-        "exists" to PyCallable { _, _ -> resolved.exists() },
-        "is_file" to PyCallable { _, _ -> resolved.isFile },
-        "is_dir" to PyCallable { _, _ -> resolved.isDirectory },
-        "mkdir" to PyCallable { _, _ -> resolved.mkdirs(); null },
-        "read_text" to PyCallable { _, _ -> if (resolved.exists()) resolved.readText() else "" },
-        "write_text" to PyCallable { a, _ -> resolved.parentFile?.mkdirs(); resolved.writeText(pyStr(a.firstOrNull())); null },
-        "name" to resolved.name,
-        "stem" to resolved.nameWithoutExtension,
-        "suffix" to if (resolved.extension.isEmpty()) "" else ".${resolved.extension}",
-        "parent" to lazyPath(resolved.parent ?: dirRoot.absolutePath, dirRoot),
-        "resolve" to PyCallable { _, _ -> makePath(resolved.canonicalPath) },
-        "__div__" to PyCallable { a, _ -> makePath(File(resolved, pyStr(a.firstOrNull())).path) },
-        "__str__" to PyCallable { _, _ -> resolved.absolutePath },
-      ))
+      return lazyPath(resolved.absolutePath, dirRoot)
     }
     return PyObject("module", mutableMapOf(
       "Path" to PyCallable { a, _ -> makePath(pyStr(a.firstOrNull() ?: ".")) }
     ))
   }
 
-  private fun lazyPath(path: String, dirRoot: File): PyObject = PyObject("Path", mutableMapOf(
-    "exists" to PyCallable { _, _ -> File(path).exists() },
-    "__div__" to PyCallable { a, _ ->
-      val f = File(path, pyStr(a.firstOrNull()))
-      PyObject("Path", mutableMapOf(
-        "exists" to PyCallable { _, _ -> f.exists() },
-        "read_text" to PyCallable { _, _ -> if (f.exists()) f.readText() else "" },
-        "write_text" to PyCallable { w, _ -> f.parentFile?.mkdirs(); f.writeText(pyStr(w.firstOrNull())); null },
-        "__str__" to PyCallable { _, _ -> f.absolutePath },
-      ))
-    },
-    "__str__" to PyCallable { _, _ -> File(path).absolutePath },
-  ))
+  private fun lazyPath(path: String, dirRoot: File): PyObject {
+    val f = resolveSafeFile(path, dirRoot) ?: File(path)
+    return PyObject("Path", mutableMapOf(
+      "_path" to f.absolutePath,
+      "_dir_root" to dirRoot,
+      "exists" to PyCallable { _, _ -> f.exists() },
+      "is_file" to PyCallable { _, _ -> f.isFile },
+      "is_dir" to PyCallable { _, _ -> f.isDirectory },
+      "mkdir" to PyCallable { _, _ -> f.mkdirs(); null },
+      "read_text" to PyCallable { _, _ -> if (f.exists()) f.readText() else "" },
+      "read_bytes" to PyCallable { _, _ -> if (f.exists()) f.readBytes() else ByteArray(0) },
+      "write_text" to PyCallable { w, _ -> f.parentFile?.mkdirs(); f.writeText(pyStr(w.firstOrNull())); null },
+      "write_bytes" to PyCallable { w, _ ->
+        f.parentFile?.mkdirs()
+        val b = (w.firstOrNull() as? ByteArray) ?: pyStr(w.firstOrNull()).toByteArray()
+        f.writeBytes(b); null
+      },
+      "name" to f.name,
+      "stem" to f.nameWithoutExtension,
+      "suffix" to if (f.extension.isEmpty()) "" else ".${f.extension}",
+      "with_suffix" to PyCallable { a, _ ->
+        val s = pyStr(a.firstOrNull())
+        val base = f.parent?.let { File(it, f.nameWithoutExtension + s) } ?: File(f.nameWithoutExtension + s)
+        lazyPath(base.path, dirRoot)
+      },
+      "with_name" to PyCallable { a, _ ->
+        val n = pyStr(a.firstOrNull())
+        val base = f.parent?.let { File(it, n) } ?: File(n)
+        lazyPath(base.path, dirRoot)
+      },
+      "resolve" to PyCallable { _, _ -> lazyPath(f.canonicalPath, dirRoot) },
+      "absolute" to PyCallable { _, _ -> lazyPath(f.absolutePath, dirRoot) },
+      "__div__" to PyCallable { a, _ -> lazyPath(File(f, pyStr(a.firstOrNull())).path, dirRoot) },
+      "__str__" to PyCallable { _, _ -> f.absolutePath },
+    ))
+  }
 
   private fun buildCopyModule(): PyObject {
     fun deepCopy(v: Any?): Any? =
@@ -1565,21 +2037,38 @@ class PygameMiniRuntime(
 
   private fun resolveSafeFile(relPath: String, base: File = appDir): File? {
     val cleanInput = relPath.replace('\\', '/')
-    if (cleanInput.startsWith("/tmp/")) {
-      val tmpFile = File(appDir, ".tmp/${cleanInput.removePrefix("/tmp/")}")
-      return if (tmpFile.canonicalPath.startsWith(appDir.canonicalPath)) tmpFile else null
+    if (cleanInput.isBlank() || cleanInput == ".") return base
+    val appCanon = appDir.canonicalPath
+    // Handle absolute paths that are already inside appDir (e.g., __file__, Path.resolve(), os.path.abspath())
+    if (cleanInput.startsWith("/")) {
+      val absFile = File(cleanInput)
+      val absCanon = runCatching { absFile.canonicalPath }.getOrNull()
+      if (absCanon != null && (absCanon == appCanon || absCanon.startsWith("$appCanon/"))) {
+        return absFile
+      }
+      if (cleanInput.startsWith("/tmp/")) {
+        val tmpFile = File(appDir, ".tmp/${cleanInput.removePrefix("/tmp/")}")
+        val tmpCanon = runCatching { tmpFile.canonicalPath }.getOrNull()
+        return if (tmpCanon != null && (tmpCanon == appCanon || tmpCanon.startsWith("$appCanon/"))) tmpFile else null
+      }
+      // Also check virtual relative fallback (stripping leading '/')
+      val relFallback = File(base, cleanInput.trimStart('/'))
+      val relCanon = runCatching { relFallback.canonicalPath }.getOrNull()
+      if (relCanon != null && (relCanon == appCanon || relCanon.startsWith("$appCanon/")) && relFallback.exists()) {
+        return relFallback
+      }
     }
     val clean = cleanInput.trimStart('/')
     val candidate = if (clean.isEmpty()) base else File(base, clean)
-    if (candidate.canonicalPath.startsWith(appDir.canonicalPath) && candidate.exists()) {
+    if (runCatching { candidate.canonicalPath.startsWith(appCanon) }.getOrDefault(false) && candidate.exists()) {
       return candidate
     }
     val appFallback = if (clean.isEmpty()) appDir else File(appDir, clean)
-    if (appFallback.canonicalPath.startsWith(appDir.canonicalPath) && appFallback.exists()) {
+    if (runCatching { appFallback.canonicalPath.startsWith(appCanon) }.getOrDefault(false) && appFallback.exists()) {
       return appFallback
     }
     // For write / new-file paths, prefer base (scriptDir) if safely inside appDir
-    return if (candidate.canonicalPath.startsWith(appDir.canonicalPath)) candidate else null
+    return if (runCatching { candidate.canonicalPath.startsWith(appCanon) }.getOrDefault(false)) candidate else null
   }
 
   // ==================== EVALUATOR (PySyntax AST) ====================
@@ -1820,30 +2309,39 @@ class PygameMiniRuntime(
   @Suppress("UNCHECKED_CAST")
   private fun execImport(s: PySyntax.ImportStmt, env: PyEnv) {
     val modules = env.get("__modules__") as? MutableMap<String, PyObject> ?: return
-    val rootModName = s.module.substringBefore('.')
-    val modObj =
-      modules[s.module]
-        ?: modules[rootModName]
-        ?: run {
-          val dirRoot = env.get("__dirRoot__") as? File
-          val pyFile =
-            dirRoot?.let {
-              resolveSafeFile("${s.module.replace('.', '/')}.py", it)
-                ?: resolveSafeFile("${s.module.replace('.', '/')}/__init__.py", it)
-            }
-          if (pyFile != null && pyFile.exists()) {
-            val modEnv = PyEnv(null)
-            installBuiltins(modEnv, pyFile.parentFile ?: dirRoot, pyFile)
-            val parsed = PySyntax.Parser(PySyntax.Lexer(pyFile.readText()).tokenize()).parseModule()
-            try {
-              execBlock(parsed, modEnv)
-            } catch (_: ReturnSignal) {
-            }
-            PyObject(s.module, modEnv.vars).also { modules[s.module] = it }
-          } else {
-            PyObject(s.module)
-          }
+    val dirRoot = env.get("__dirRoot__") as? File
+
+    fun loadPyModule(modName: String): PyObject {
+      modules[modName]?.let { return it }
+      val pyFile =
+        dirRoot?.let {
+          resolveSafeFile("${modName.replace('.', '/')}.py", it)
+            ?: resolveSafeFile("${modName.replace('.', '/')}/__init__.py", it)
         }
+      return if (pyFile != null && pyFile.exists() && pyFile.isFile) {
+        val modEnv = PyEnv(null)
+        installBuiltins(modEnv, pyFile.parentFile ?: dirRoot, pyFile)
+        val parsed = PySyntax.Parser(PySyntax.Lexer(pyFile.readText()).tokenize()).parseModule()
+        try {
+          execBlock(parsed, modEnv)
+        } catch (_: ReturnSignal) {
+        }
+        PyObject(modName, modEnv.vars).also { modules[modName] = it }
+      } else {
+        PyObject(modName)
+      }
+    }
+
+    // Handle `from . import foo`
+    if (s.module.isEmpty() && s.names.isNotEmpty()) {
+      for ((orig, alias) in s.names) {
+        if (orig != "*") env.setLocal(alias, loadPyModule(orig))
+      }
+      return
+    }
+
+    val rootModName = s.module.substringBefore('.')
+    val modObj = modules[s.module] ?: modules[rootModName] ?: loadPyModule(s.module)
 
     if (s.names.isEmpty()) {
       env.setLocal(s.alias ?: rootModName, modules[rootModName] ?: modObj)
@@ -1852,7 +2350,9 @@ class PygameMiniRuntime(
         if (orig == "*") {
           modObj.fields.forEach { (k, v) -> env.setLocal(k, v) }
         } else {
-          env.setLocal(alias, modObj.fields[orig])
+          val field = modObj.fields[orig]
+          if (field != null) env.setLocal(alias, field)
+          else env.setLocal(alias, modules["${s.module}.$orig"] ?: loadPyModule("${s.module}.$orig"))
         }
       }
     }
@@ -1891,6 +2391,15 @@ class PygameMiniRuntime(
           if (i in list.indices) list[i] = finalVal
         } else if (container is MutableMap<*, *>) {
           (container as MutableMap<Any?, Any?>)[idxVal] = finalVal
+        } else if (container is ByteArray) {
+          val i = toInt(idxVal).let { if (it < 0) container.size + it else it }
+          if (i in container.indices) container[i] = toInt(finalVal).toByte()
+        } else if (container is PyObject && container.fields.containsKey("_is_ctypes_array")) {
+          val items = container.fields["_items"] as? MutableList<Any?>
+          if (items != null) {
+            val i = toInt(idxVal).let { if (it < 0) items.size + it else it }
+            if (i in items.indices) items[i] = finalVal
+          }
         }
       }
       else -> Unit
@@ -2137,6 +2646,10 @@ class PygameMiniRuntime(
           } else {
             null
           }
+        } else if (obj.typeName == "Path" && attr == "parent") {
+          val p = obj.fields["_path"] as? String ?: ""
+          val root = obj.fields["_dir_root"] as? File ?: appDir
+          lazyPath(File(p).parent ?: root.absolutePath, root)
         } else {
           obj.lookupAttr(attr)
         }
@@ -2393,6 +2906,7 @@ class PygameMiniRuntime(
         }
         "splitlines" -> PyCallable { _, _ -> obj.split("\n").toMutableList() }
         "join" -> PyCallable { a, _ -> toIterableList(a.firstOrNull()).joinToString(obj) { pyStr(it) } }
+        "encode" -> PyCallable { _, _ -> obj.toByteArray(Charsets.UTF_8) }
         "format" -> PyCallable { a, _ ->
           var res = obj
           var idx = 0
@@ -2404,6 +2918,20 @@ class PygameMiniRuntime(
         }
         else -> null
       }
+      is ByteArray -> when (attr) {
+        "decode" -> PyCallable { _, _ -> String(obj, Charsets.UTF_8) }
+        "hex" -> PyCallable { _, _ -> obj.joinToString("") { "%02x".format(it) } }
+        "startswith" -> PyCallable { a, _ ->
+          val pref = (a.firstOrNull() as? ByteArray) ?: pyStr(a.firstOrNull()).toByteArray()
+          obj.size >= pref.size && pref.indices.all { obj[it] == pref[it] }
+        }
+        "endswith" -> PyCallable { a, _ ->
+          val suf = (a.firstOrNull() as? ByteArray) ?: pyStr(a.firstOrNull()).toByteArray()
+          obj.size >= suf.size && suf.indices.all { obj[obj.size - suf.size + it] == suf[it] }
+        }
+        "strip" -> PyCallable { _, _ -> String(obj, Charsets.UTF_8).trim().toByteArray(Charsets.UTF_8) }
+        else -> null
+      }
       else -> null
     }
   }
@@ -2411,6 +2939,13 @@ class PygameMiniRuntime(
   private fun evalIndex(container: Any?, key: Any?): Any? {
     if (container is PyObject && container.typeName == "KeyState") {
       return isKeyDown(toInt(key))
+    }
+    if (container is PyObject && container.fields.containsKey("_is_ctypes_array")) {
+      val items = container.fields["_items"] as? List<*>
+      if (items != null) {
+        val i = toInt(key).let { if (it < 0) items.size + it else it }
+        return items.getOrNull(i)
+      }
     }
     if (container is PyObject) {
       val getItem = container.lookupAttr("__getitem__") as? PyCallable
@@ -2424,6 +2959,10 @@ class PygameMiniRuntime(
       is List<*> -> {
         val i = toInt(key).let { if (it < 0) container.size + it else it }
         container.getOrNull(i)
+      }
+      is ByteArray -> {
+        val i = toInt(key).let { if (it < 0) container.size + it else it }
+        if (i in container.indices) container[i].toInt() and 0xFF else null
       }
       is Map<*, *> -> container[key]
       is String -> {
@@ -2440,6 +2979,7 @@ class PygameMiniRuntime(
       when (container) {
         is List<*> -> container.size
         is String -> container.length
+        is ByteArray -> container.size
         else -> return null
       }
     val defStart = if (step > 0) 0 else size - 1
@@ -2464,6 +3004,7 @@ class PygameMiniRuntime(
     return when (container) {
       is List<*> -> indices.map { container[it] }.toMutableList()
       is String -> buildString { indices.forEach { append(container[it]) } }
+      is ByteArray -> ByteArray(indices.size) { idx -> container[indices[idx]] }
       else -> null
     }
   }
@@ -2473,13 +3014,17 @@ class PygameMiniRuntime(
       "+" -> when {
         l is String || r is String -> pyStr(l) + pyStr(r)
         l is List<*> && r is List<*> -> (l + r).toMutableList()
+        l is ByteArray && r is ByteArray -> l + r
         l is Int && r is Int -> l + r
         else -> toDouble(l) + toDouble(r)
       }
       "-" -> if (l is Int && r is Int) l - r else toDouble(l) - toDouble(r)
       "*" -> when {
+        PyCtypesSdl2.isCtypesType(l) && r is Number -> PyCtypesSdl2.makeCtypesArrayType(l, r.toInt())
+        PyCtypesSdl2.isCtypesType(r) && l is Number -> PyCtypesSdl2.makeCtypesArrayType(r, l.toInt())
         l is String && r is Int -> l.repeat(r.coerceAtLeast(0))
         l is Int && r is String -> r.repeat(l.coerceAtLeast(0))
+        l is ByteArray && r is Int -> ByteArray(l.size * r.coerceAtLeast(0)) { i -> l[i % l.size] }
         l is List<*> && r is Int -> {
           val out = mutableListOf<Any?>()
           repeat(r.coerceAtLeast(0)) { out.addAll(l) }
@@ -2553,13 +3098,21 @@ class PygameMiniRuntime(
       is Set<*> -> v.toList()
       is Map<*, *> -> v.keys.toList()
       is String -> v.map { it.toString() }
+      is ByteArray -> v.map { it.toInt() and 0xFF }
       is PyRect -> listOf(v.x.toInt(), v.y.toInt(), v.w.toInt(), v.h.toInt())
       is PyObject -> {
-        if (v.typeName == "Group") {
-          @Suppress("UNCHECKED_CAST")
-          (v.lookupAttr("sprites") as? PyCallable)?.call(emptyList(), emptyMap()) as? List<Any?> ?: emptyList()
-        } else {
-          emptyList()
+        when {
+          v.typeName == "Group" -> {
+            @Suppress("UNCHECKED_CAST")
+            (v.lookupAttr("sprites") as? PyCallable)?.call(emptyList(), emptyMap()) as? List<Any?> ?: emptyList()
+          }
+          v.typeName == "TextIOWrapper" -> {
+            (v.fields["__raw__"] as? PyFileHandle)?.readlines() ?: emptyList()
+          }
+          v.fields.containsKey("_is_ctypes_array") -> {
+            (v.fields["_items"] as? List<*>) ?: emptyList()
+          }
+          else -> emptyList()
         }
       }
       else -> emptyList()
@@ -2616,6 +3169,7 @@ class PygameMiniRuntime(
       null -> "None"
       true -> "True"
       false -> "False"
+      is ByteArray -> String(v, Charsets.UTF_8)
       is List<*> -> v.joinToString(", ", "[", "]") { pyStr(it) }
       is PyRect -> "Rect(${v.x.toInt()}, ${v.y.toInt()}, ${v.w.toInt()}, ${v.h.toInt()})"
       is PyObject -> (v.lookupAttr("__str__") as? PyCallable)?.call(emptyList(), emptyMap())?.toString()

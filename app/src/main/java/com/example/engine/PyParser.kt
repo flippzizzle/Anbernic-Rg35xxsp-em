@@ -351,12 +351,32 @@ object PySyntax {
     }
 
     private fun parseStmtList(): List<Stmt> {
-      val out = mutableListOf(parseStmt())
+      val out = mutableListOf<Stmt>()
+      out.addAll(parseSingleStmtOrImports())
       while (matchOp(";")) {
         if (peek().type == TokType.NEWLINE || peek().type == TokType.EOF || peek().type == TokType.DEDENT) break
-        out.add(parseStmt())
+        out.addAll(parseSingleStmtOrImports())
       }
       return out
+    }
+
+    private fun parseSingleStmtOrImports(): List<Stmt> {
+      while (peek().type == TokType.NEWLINE) next()
+      if (isKw("import")) {
+        val line = peek().line
+        next()
+        val out = mutableListOf<Stmt>()
+        while (true) {
+          val mod = readDottedName()
+          val alias = if (matchKw("as")) next().text else null
+          if (mod.isNotEmpty()) {
+            out.add(ImportStmt(mod, alias, emptyList(), line))
+          }
+          if (!matchOp(",")) break
+        }
+        return if (out.isEmpty()) listOf(PassStmt(line)) else out
+      }
+      return listOf(parseStmt())
     }
 
     private fun parseStmt(): Stmt {
@@ -419,7 +439,11 @@ object PySyntax {
             val bases = mutableListOf<Expr>()
             if (matchOp("(")) {
               while (!matchOp(")") && peek().type != TokType.EOF) {
-                bases.add(parseExpr())
+                if (peek().type == TokType.IDENT && isOp("=", 1)) {
+                  next(); next(); parseExpr()
+                } else {
+                  bases.add(parseExpr())
+                }
                 matchOp(",")
               }
             }
