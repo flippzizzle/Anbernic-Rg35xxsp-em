@@ -1,0 +1,6 @@
+{
+  "name": "SP App Lab",
+  "description": "RG35XXSP handheld emulator and app previewer for testing homebrew apps, web apps, and launch scripts on your phone.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

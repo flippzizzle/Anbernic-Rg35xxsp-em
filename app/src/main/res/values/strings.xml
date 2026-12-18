@@ -1,0 +1,23 @@
+<resources>
+    <string name="app_name">SP App Lab</string>
+    <string name="cd_load_app">Load Anbernic app file</string>
+    <string name="cd_app_library">Open app library</string>
+    <string name="cd_dev_inspector">Open developer inspector</string>
+    <string name="cd_close_lid">Toggle clamshell lid</string>
+    <string name="cd_reset_app">Restart running app</string>
+    <string name="cd_dpad">Directional pad</string>
+    <string name="cd_button_a">A button</string>
+    <string name="cd_button_b">B button</string>
+    <string name="cd_button_x">X button</string>
+    <string name="cd_button_y">Y button</string>
+    <string name="cd_button_start">Start button</string>
+    <string name="cd_button_select">Select button</string>
+    <string name="cd_button_menu">Menu button</string>
+    <string name="cd_button_l1">L1 shoulder trigger</string>
+    <string name="cd_button_l2">L2 shoulder trigger</string>
+    <string name="cd_button_r1">R1 shoulder trigger</string>
+    <string name="cd_button_r2">R2 shoulder trigger</string>
+    <string name="cd_volume_up">Volume up</string>
+    <string name="cd_volume_down">Volume down</string>
+    <string name="cd_open_lid">Open RG35XXSP lid</string>
+</resources>
