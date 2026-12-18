@@ -71,6 +71,7 @@ class PygameMiniRuntime(
   private val eventQueue = ConcurrentLinkedQueue<PyObject>()
   private val pressedKeyCodes = mutableSetOf<Int>()
   private val pressedButtons = mutableSetOf<SpButton>()
+  private val activeCallEnvs = ArrayDeque<PyEnv>()
 
   fun getDisplayBitmap(): Bitmap = frontBitmap
 
@@ -163,6 +164,7 @@ class PygameMiniRuntime(
     hasDisplayInit = false
     joystickActive = false
     currentLine = 0
+    activeCallEnvs.clear()
 
     try {
       val file = resolveSafeFile(entryFile, appDir) ?: error("Python file not found: $entryFile")
@@ -571,9 +573,10 @@ class PygameMiniRuntime(
       v is PyCallable || (v is PyObject && v.lookupAttr("__call__") != null)
     })
     env.setLocal("super", PyCallable { _, _ ->
-      // Lightweight super() helper: returns proxy searching parent class methods
-      val curSelf = env.get("self") as? PyObject
-      val curCls = curSelf?.pyClass
+      // Resolve super() from the active function call frame and its defining class
+      val frame = activeCallEnvs.lastOrNull()
+      val curSelf = frame?.get("self") as? PyObject
+      val curCls = (frame?.get("__this_class__") as? PyClass) ?: curSelf?.pyClass
       PyObject("super", mutableMapOf("__super_self__" to curSelf, "__super_cls__" to curCls))
     })
     env.setLocal("open", PyCallable { args, kwargs ->
@@ -619,7 +622,12 @@ class PygameMiniRuntime(
     modules["collections"] = buildCollectionsModule()
     modules["dataclasses"] = PyObject("module", mutableMapOf("dataclass" to env.get("dataclass"), "field" to PyCallable { _, kw -> kw["default"] }))
     modules["typing"] = buildTypingModule()
-    modules["pygame"] = buildPygameModule(dirRoot)
+    val pygameMod = buildPygameModule(dirRoot)
+    modules["pygame"] = pygameMod
+    modules["pygame.locals"] = pygameMod
+    for (subName in listOf("display", "time", "event", "key", "mouse", "draw", "font", "image", "transform", "mixer", "joystick", "sprite")) {
+      (pygameMod.fields[subName] as? PyObject)?.let { modules["pygame.$subName"] = it }
+    }
     env.setLocal("__modules__", modules)
     env.setLocal("__dirRoot__", dirRoot)
   }
@@ -1349,6 +1357,87 @@ class PygameMiniRuntime(
       },
     ))
 
+    val spriteClassEnv = PyEnv(null)
+    spriteClassEnv.setLocal("__init__", PyCallable { a, _ ->
+      val self = a.firstOrNull() as? PyObject ?: return@PyCallable null
+      val groups = a.drop(1)
+      self.fields["__groups__"] = mutableListOf<PyObject>()
+      groups.forEach { g ->
+        val gObj = g as? PyObject
+        val addFn = gObj?.lookupAttr("add") as? PyCallable
+        addFn?.call(listOf(self), emptyMap())
+      }
+      null
+    })
+    spriteClassEnv.setLocal("kill", PyCallable { a, _ ->
+      val self = a.firstOrNull() as? PyObject ?: return@PyCallable null
+      @Suppress("UNCHECKED_CAST")
+      val groups = (self.fields["__groups__"] as? MutableList<PyObject>)?.toList().orEmpty()
+      groups.forEach { g ->
+        (g.lookupAttr("remove") as? PyCallable)?.call(listOf(self), emptyMap())
+      }
+      null
+    })
+    spriteClassEnv.setLocal("update", PyCallable { _, _ -> null })
+    val spriteBaseClass = PyClass("Sprite", emptyList(), spriteClassEnv)
+
+    val spriteGroupCallable = PyCallable { a, _ ->
+      val items = mutableListOf<PyObject>()
+      lateinit var groupObj: PyObject
+      fun addSprite(s: Any?) {
+        if (s is PyObject && s !in items) {
+          items.add(s)
+          @Suppress("UNCHECKED_CAST")
+          val gList = (s.fields.getOrPut("__groups__") { mutableListOf<PyObject>() } as? MutableList<PyObject>)
+          if (gList != null && groupObj !in gList) gList.add(groupObj)
+        } else if (s is List<*>) {
+          s.forEach { addSprite(it) }
+        }
+      }
+      groupObj = PyObject("Group", mutableMapOf(
+        "add" to PyCallable { args, _ -> args.forEach { addSprite(it) }; null },
+        "remove" to PyCallable { args, _ ->
+          args.forEach { arg ->
+            if (arg is PyObject) {
+              items.remove(arg)
+              @Suppress("UNCHECKED_CAST")
+              (arg.fields["__groups__"] as? MutableList<PyObject>)?.remove(groupObj)
+            }
+          }
+          null
+        },
+        "empty" to PyCallable { _, _ -> items.clear(); null },
+        "sprites" to PyCallable { _, _ -> items.toMutableList<Any?>() },
+        "has" to PyCallable { args, _ -> args.all { it in items } },
+        "update" to PyCallable { args, kw ->
+          items.toList().forEach { sp ->
+            (sp.lookupAttr("update") as? PyCallable)?.call(args, kw)
+          }
+          null
+        },
+        "draw" to PyCallable { args, _ ->
+          val dst = args.firstOrNull() as? PySurface ?: return@PyCallable null
+          items.forEach { sp ->
+            val img = sp.lookupAttr("image") as? PySurface
+            val rect = sp.lookupAttr("rect") as? PyRect
+            if (img != null && rect != null) {
+              dst.canvas.drawBitmap(img.bitmap, rect.x, rect.y, Paint().apply { alpha = img.alpha })
+            }
+          }
+          items.mapNotNull { it.lookupAttr("rect") as? PyRect }.toMutableList<Any?>()
+        },
+        "__len__" to PyCallable { _, _ -> items.size },
+      ))
+      a.forEach { addSprite(it) }
+      groupObj
+    }
+    val spriteMod = PyObject("module", mutableMapOf(
+      "Sprite" to spriteBaseClass,
+      "Group" to spriteGroupCallable,
+      "GroupSingle" to spriteGroupCallable,
+      "RenderPlain" to spriteGroupCallable,
+    ))
+
     val fields = mutableMapOf<String, Any?>(
       "init" to PyCallable { _, _ -> mutableListOf<Any?>(6, 0) },
       "quit" to PyCallable { _, _ -> throw StopSignal() },
@@ -1363,6 +1452,7 @@ class PygameMiniRuntime(
       "transform" to transformMod,
       "mixer" to mixerMod,
       "joystick" to joystickMod,
+      "sprite" to spriteMod,
       "Surface" to PyCallable { args, _ ->
         val sz = args.firstOrNull() as? List<*>
         PySurface(toInt(sz?.getOrNull(0) ?: 64), toInt(sz?.getOrNull(1) ?: 64))
@@ -1550,11 +1640,14 @@ class PygameMiniRuntime(
         val fn = PyCallable { args, kwargs ->
           val local = PyEnv(env)
           bindFunctionParams(s.params, args, kwargs, env, local)
+          activeCallEnvs.addLast(local)
           try {
             execBlock(s.body, local)
             null
           } catch (r: ReturnSignal) {
             r.value
+          } finally {
+            activeCallEnvs.removeLastOrNull()
           }
         }
         var decorated: Any? = fn
@@ -1567,8 +1660,9 @@ class PygameMiniRuntime(
       is PySyntax.ClassStmt -> {
         val baseClasses = s.bases.mapNotNull { evalExpr(it, env) as? PyClass }
         val classEnv = PyEnv(env)
-        execBlock(s.body, classEnv)
         val cls = PyClass(s.name, baseClasses, classEnv)
+        classEnv.setLocal("__this_class__", cls)
+        execBlock(s.body, classEnv)
         if ("dataclass" in s.decorators && !classEnv.vars.containsKey("__init__")) {
           val fieldDefaults =
             s.body.mapNotNull { st ->
@@ -1823,6 +1917,18 @@ class PygameMiniRuntime(
           "topleft" -> (value as? List<*>)?.let {
             o.x = toDouble(it.getOrNull(0)).toFloat()
             o.y = toDouble(it.getOrNull(1)).toFloat()
+          }
+          "midtop" -> (value as? List<*>)?.let {
+            o.x = toDouble(it.getOrNull(0)).toFloat() - o.w / 2f
+            o.y = toDouble(it.getOrNull(1)).toFloat()
+          }
+          "midbottom" -> (value as? List<*>)?.let {
+            o.x = toDouble(it.getOrNull(0)).toFloat() - o.w / 2f
+            o.y = toDouble(it.getOrNull(1)).toFloat() - o.h
+          }
+          "size" -> (value as? List<*>)?.let {
+            o.w = toDouble(it.getOrNull(0)).toFloat()
+            o.h = toDouble(it.getOrNull(1)).toFloat()
           }
         }
       }
@@ -2099,7 +2205,20 @@ class PygameMiniRuntime(
         }
         "set_alpha" -> PyCallable { a, _ -> obj.alpha = toInt(a.firstOrNull() ?: 255).coerceIn(0, 255); null }
         "get_alpha" -> PyCallable { _, _ -> obj.alpha }
-        "set_colorkey" -> PyCallable { a, _ -> obj.colorKey = a.firstOrNull()?.let { parsePyColor(it) }; null }
+        "set_colorkey" -> PyCallable { a, _ ->
+          val keyCol = a.firstOrNull()?.let { parsePyColor(it) }
+          obj.colorKey = keyCol
+          if (keyCol != null) {
+            val rgbKey = keyCol and 0x00FFFFFF
+            val px = IntArray(obj.width * obj.height)
+            obj.bitmap.getPixels(px, 0, obj.width, 0, 0, obj.width, obj.height)
+            for (i in px.indices) {
+              if ((px[i] and 0x00FFFFFF) == rgbKey) px[i] = Color.TRANSPARENT
+            }
+            obj.bitmap.setPixels(px, 0, obj.width, 0, 0, obj.width, obj.height)
+          }
+          null
+        }
         "get_at" -> PyCallable { a, _ ->
           val pt = a.firstOrNull() as? List<*> ?: listOf(0, 0)
           val px = toInt(pt.getOrNull(0)).coerceIn(0, obj.width - 1)
@@ -2132,6 +2251,10 @@ class PygameMiniRuntime(
         "topright" -> mutableListOf<Any?>((obj.x + obj.w).toInt(), obj.y.toInt())
         "bottomleft" -> mutableListOf<Any?>(obj.x.toInt(), (obj.y + obj.h).toInt())
         "bottomright" -> mutableListOf<Any?>((obj.x + obj.w).toInt(), (obj.y + obj.h).toInt())
+        "midtop" -> mutableListOf<Any?>((obj.x + obj.w / 2f).toInt(), obj.y.toInt())
+        "midbottom" -> mutableListOf<Any?>((obj.x + obj.w / 2f).toInt(), (obj.y + obj.h).toInt())
+        "midleft" -> mutableListOf<Any?>(obj.x.toInt(), (obj.y + obj.h / 2f).toInt())
+        "midright" -> mutableListOf<Any?>((obj.x + obj.w).toInt(), (obj.y + obj.h / 2f).toInt())
         "size" -> mutableListOf<Any?>(obj.w.toInt(), obj.h.toInt())
         "colliderect" -> PyCallable { args, _ ->
           val o = toPyRect(args.firstOrNull())
@@ -2431,6 +2554,14 @@ class PygameMiniRuntime(
       is Map<*, *> -> v.keys.toList()
       is String -> v.map { it.toString() }
       is PyRect -> listOf(v.x.toInt(), v.y.toInt(), v.w.toInt(), v.h.toInt())
+      is PyObject -> {
+        if (v.typeName == "Group") {
+          @Suppress("UNCHECKED_CAST")
+          (v.lookupAttr("sprites") as? PyCallable)?.call(emptyList(), emptyMap()) as? List<Any?> ?: emptyList()
+        } else {
+          emptyList()
+        }
+      }
       else -> emptyList()
     }
 

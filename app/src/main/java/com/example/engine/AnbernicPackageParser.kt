@@ -718,9 +718,17 @@ object AnbernicPackageParser {
     allFiles: List<String>,
   ): String? {
     if (scriptText.isBlank()) return null
-    val match = Regex("([A-Za-z0-9_./-]+\\$extension)", RegexOption.IGNORE_CASE).find(scriptText)
-    val rawName = match?.groupValues?.getOrNull(1)?.substringAfterLast('/') ?: return null
-    return allFiles.firstOrNull { it.endsWith("/$rawName", true) || it.equals(rawName, true) }
+    val candidates =
+      extractTargetPathsFromShell(scriptText)
+        .filter { it.endsWith(extension, ignoreCase = true) }
+    for (hint in candidates) {
+      val exact = allFiles.firstOrNull { it.equals(hint, true) || it.endsWith("/$hint", true) }
+      if (exact != null) return exact
+      val base = hint.substringAfterLast('/')
+      val byFile = allFiles.firstOrNull { it.equals(base, true) || it.endsWith("/$base", true) }
+      if (byFile != null) return byFile
+    }
+    return null
   }
 
   private fun isElfBinary(file: File): Boolean {

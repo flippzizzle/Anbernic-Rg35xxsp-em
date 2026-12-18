@@ -272,8 +272,8 @@ private fun ShellScriptScreen(
         .padding(10.dp),
   ) {
     Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween,
+      modifier = Modifier.fillMaxWidth().padding(end = 112.dp),
+      horizontalArrangement = Arrangement.Start,
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Text(
@@ -283,12 +283,6 @@ private fun ShellScriptScreen(
         color = AccentEmerald,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-      )
-      Text(
-        text = if (shellState.isRunning) "RUNNING" else "EXIT ${shellState.exitCode ?: 0}",
-        fontFamily = JetBrainsMonoFontFamily,
-        fontSize = 9.sp,
-        color = if (shellState.isRunning) AccentCyan else AccentAmber,
       )
     }
     Spacer(modifier = Modifier.height(6.dp))
@@ -354,12 +348,24 @@ private fun ShellScriptScreen(
           )
         }
       }
-      Text(
-        text = "Press [A] or [START] to re-run script",
-        fontFamily = JetBrainsMonoFontFamily,
-        fontSize = 9.sp,
-        color = Color(0xFF64748B),
-      )
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "Press [A] or [START] to re-run script",
+          fontFamily = JetBrainsMonoFontFamily,
+          fontSize = 9.sp,
+          color = Color(0xFF64748B),
+        )
+        Text(
+          text = if (shellState.isRunning) "RUNNING" else "EXIT ${shellState.exitCode ?: 0}",
+          fontFamily = JetBrainsMonoFontFamily,
+          fontSize = 9.sp,
+          color = if (shellState.isRunning) AccentCyan else AccentAmber,
+        )
+      }
     }
   }
 }
@@ -573,8 +579,8 @@ private fun AnbernicPackageSimScreen(
         .padding(10.dp),
   ) {
     Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween,
+      modifier = Modifier.fillMaxWidth().padding(end = 112.dp),
+      horizontalArrangement = Arrangement.Start,
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Text(
@@ -585,12 +591,6 @@ private fun AnbernicPackageSimScreen(
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier.weight(1f),
-      )
-      Text(
-        text = "[L1/R1] TAB",
-        fontFamily = JetBrainsMonoFontFamily,
-        fontSize = 9.sp,
-        color = Color(0xFF94A3B8),
       )
     }
 
@@ -620,6 +620,14 @@ private fun AnbernicPackageSimScreen(
           )
         }
       }
+      Spacer(modifier = Modifier.weight(1f))
+      Text(
+        text = "[L1/R1] TAB",
+        fontFamily = JetBrainsMonoFontFamily,
+        fontSize = 9.sp,
+        color = Color(0xFF94A3B8),
+        modifier = Modifier.align(Alignment.CenterVertically),
+      )
     }
 
     Spacer(modifier = Modifier.height(8.dp))

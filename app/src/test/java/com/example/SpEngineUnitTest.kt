@@ -219,4 +219,57 @@ class SpEngineUnitTest {
     val targets = com.example.engine.AnbernicPackageParser.extractTargetPathsFromShell(sh, "Equine Studio")
     assertTrue(targets.any { it.equals("Equine Studio/game.py", ignoreCase = true) })
   }
+
+  @Test
+  fun pygameSpriteLocalsAndMultilevelSuperWorkCleanly() {
+    val dir = createTempDirectory("py_sprite_test").toFile()
+    try {
+      File(dir, "main.py").writeText(
+        """
+        import pygame
+        from pygame.locals import K_UP, QUIT
+
+        class BaseActor(pygame.sprite.Sprite):
+            def __init__(self):
+                super().__init__()
+                self.tier = 1
+
+        class MidActor(BaseActor):
+            def __init__(self):
+                super().__init__()
+                self.tier += 10
+
+        class TopActor(MidActor):
+            def __init__(self):
+                super().__init__()
+                self.image = pygame.Surface((16, 16))
+                self.image.fill((255, 0, 255))
+                self.image.set_colorkey((255, 0, 255))
+                self.rect = self.image.get_rect(midtop=(320, 100))
+
+            def update(self, dx):
+                self.rect.x += dx
+
+        pygame.init()
+        screen = pygame.display.set_mode((640, 480))
+        grp = pygame.sprite.Group()
+        actor = TopActor()
+        grp.add(actor)
+        grp.update(5)
+        grp.draw(screen)
+        print(f"SPRITE_OK:{actor.tier}:{len(grp)}:{actor.rect.midtop[0]}:{K_UP}:{QUIT}")
+        """.trimIndent()
+      )
+      val logs = mutableListOf<String>()
+      val py = PygameMiniRuntime(dir, "main.py") { _, msg -> logs.add(msg) }
+      py.runBlocking()
+      assertNull("Unexpected Python error: ${py.errorMessage}", py.errorMessage)
+      assertTrue(
+        "Expected SPRITE_OK log, got: $logs",
+        logs.any { it.contains("SPRITE_OK:11:1:325:273:256") },
+      )
+    } finally {
+      dir.deleteRecursively()
+    }
+  }
 }

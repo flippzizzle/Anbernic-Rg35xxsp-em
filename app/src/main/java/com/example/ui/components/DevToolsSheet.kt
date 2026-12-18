@@ -27,9 +27,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -95,7 +95,7 @@ fun DevToolsSheet(
         }
       }
 
-      TabRow(selectedTabIndex = selectedTab, containerColor = WorkbenchSurface) {
+      PrimaryTabRow(selectedTabIndex = selectedTab, containerColor = WorkbenchSurface) {
         Tab(
           selected = selectedTab == 0,
           onClick = { selectedTab = 0 },
