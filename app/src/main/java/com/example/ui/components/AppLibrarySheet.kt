@@ -18,7 +18,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Terminal
@@ -51,6 +53,7 @@ import com.example.model.AnbernicAppType
 import com.example.ui.theme.AccentAmber
 import com.example.ui.theme.AccentCyan
 import com.example.ui.theme.AccentEmerald
+import com.example.ui.theme.AccentRose
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.WorkbenchBorder
 import com.example.ui.theme.WorkbenchSurface
@@ -87,7 +90,7 @@ fun AppLibrarySheet(
             style = MaterialTheme.typography.titleMedium,
           )
           Text(
-            text = "Load .zip, .html, .ch8, .sh, .lua, .py, or .json packages",
+            text = "Runs .zip, .love, .lua, .py, .html, .sh, .ch8",
             style = MaterialTheme.typography.bodyMedium,
             color = WorkbenchTextSecondary,
           )
@@ -114,7 +117,7 @@ fun AppLibrarySheet(
         Tab(
           selected = selectedTab == 1,
           onClick = { selectedTab = 1 },
-          text = { Text("RG35XXSP SDK Guide") },
+          text = { Text("How to Upload & SDK") },
         )
       }
 
@@ -156,12 +159,18 @@ private fun AppCartridgeCard(
   val accent =
     when (app.type) {
       AnbernicAppType.WEB_BUNDLE -> AccentCyan
+      AnbernicAppType.LOVE2D_LUA -> AccentEmerald
+      AnbernicAppType.PYTHON_PYGAME -> AccentCyan
+      AnbernicAppType.SHELL_SCRIPT -> AccentEmerald
       AnbernicAppType.CHIP8_ROM -> AccentAmber
-      AnbernicAppType.ANBERNIC_PACKAGE -> AccentEmerald
+      AnbernicAppType.ANBERNIC_PACKAGE -> AccentRose
     }
   val icon =
     when (app.type) {
       AnbernicAppType.WEB_BUNDLE -> Icons.Filled.Web
+      AnbernicAppType.LOVE2D_LUA -> Icons.Filled.Gamepad
+      AnbernicAppType.PYTHON_PYGAME -> Icons.Filled.Code
+      AnbernicAppType.SHELL_SCRIPT -> Icons.Filled.Terminal
       AnbernicAppType.CHIP8_ROM -> Icons.Filled.Memory
       AnbernicAppType.ANBERNIC_PACKAGE -> Icons.Filled.Terminal
     }
@@ -249,39 +258,65 @@ private fun SdkQuickGuideView(modifier: Modifier = Modifier) {
   ) {
     item {
       Text(
-        text = "1. HTML5 / Canvas Apps (.html or .zip with index.html)",
+        text = "How to Upload & Run Your Anbernic App",
         style = MaterialTheme.typography.titleSmall,
         color = AccentCyan,
       )
       Text(
         text =
-          "Design at 640×480 (4:3). Every RG35XXSP button automatically fires standard KeyboardEvents (Arrows, Z=A, X=B, A=X, S=Y, Q=L1, E=R1, 1=L2, 2=R2, Enter=Start, Shift=Select, Esc=Menu), navigator.getGamepads()[0], and window.RG35XXSP.isPressed('A').",
+          "Copy your project folder or .zip onto your phone (Downloads / Drive / USB), tap the Folder icon in the top bar (or 'Load App'), and pick the file. SP App Lab automatically extracts .zip bundles and launches the matching 640x480 runtime:",
         style = MaterialTheme.typography.bodyMedium,
         color = WorkbenchTextSecondary,
       )
     }
     item {
       Text(
-        text = "2. Anbernic CFW Packages (.zip, .sh, .lua, .py, .json)",
+        text = "1. LÖVE2D / Lua (.love, .lua, or .zip with main.lua)",
         style = MaterialTheme.typography.titleSmall,
         color = AccentEmerald,
       )
       Text(
         text =
-          "Import your MuOS / StockOS / PortMaster launch.sh or app zip to inspect files, validate 640×480 & gptokeyb/SDL flags, and interactively test every physical RG35XXSP input before flashing your SD card.",
+          "Executes real Lua code via LuaJ VM with love.graphics, love.keyboard, love.joystick, love.filesystem, and PNG images from your zip.",
         style = MaterialTheme.typography.bodyMedium,
         color = WorkbenchTextSecondary,
       )
     }
     item {
       Text(
-        text = "3. CHIP-8 / Super-CHIP Homebrew (.ch8, .sc8)",
+        text = "2. Python / Pygame (.py or .zip with main.py / launch.sh)",
+        style = MaterialTheme.typography.titleSmall,
+        color = AccentCyan,
+      )
+      Text(
+        text =
+          "Executes Python + pygame.display / draw / event / key / font / image at 640x480 mapped to the RG35XXSP controls.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = WorkbenchTextSecondary,
+      )
+    }
+    item {
+      Text(
+        text = "3. HTML5 / Canvas (.html or .zip with index.html)",
+        style = MaterialTheme.typography.titleSmall,
+        color = AccentCyan,
+      )
+      Text(
+        text =
+          "Runs at 640x480 with KeyboardEvents (Arrows, Z=A, X=B, A=X, S=Y, Q=L1, E=R1, Enter=Start, Shift=Select), navigator.getGamepads()[0], and window.RG35XXSP.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = WorkbenchTextSecondary,
+      )
+    }
+    item {
+      Text(
+        text = "4. Shell / Dialog TUI (.sh) & CHIP-8 (.ch8)",
         style = MaterialTheme.typography.titleSmall,
         color = AccentAmber,
       )
       Text(
         text =
-          "Executes native binary opcodes on the built-in pure-Kotlin VM with buzzer audio and D-Pad + A/B/X/Y/L/R mapping.",
+          "Runs shell scripts with interactive dialog/whiptail D-Pad menus or CHIP-8 binary ROMs. Note: compiled ARM64 Linux ELF binaries cannot run directly on Android and show a compatibility report instead.",
         style = MaterialTheme.typography.bodyMedium,
         color = WorkbenchTextSecondary,
       )

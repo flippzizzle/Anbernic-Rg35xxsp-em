@@ -1,13 +1,17 @@
 package com.example.viewmodel
 
 import android.app.Application
-import android.net.Uri
+import android.graphics.Bitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AppLibraryRepository
 import com.example.data.HardwarePreferences
 import com.example.engine.Chip8Engine
+import com.example.engine.Love2dRuntime
+import com.example.engine.PygameMiniRuntime
 import com.example.engine.RetroBuzzerAudio
+import com.example.engine.ShellScriptRuntime
+import com.example.engine.ShellScreenState
 import com.example.model.AnbernicAppEntry
 import com.example.model.AnbernicAppType
 import com.example.model.ConsoleLogEntry
@@ -58,9 +62,23 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
   private val _chip8Frame = MutableStateFlow(Chip8FrameSnapshot())
   val chip8Frame: StateFlow<Chip8FrameSnapshot> = _chip8Frame.asStateFlow()
 
-  private var chip8Job: Job? = null
+  private val _runtimeBitmap = MutableStateFlow<Bitmap?>(null)
+  val runtimeBitmap: StateFlow<Bitmap?> = _runtimeBitmap.asStateFlow()
+
+  private val _runtimeFrameTick = MutableStateFlow(0L)
+  val runtimeFrameTick: StateFlow<Long> = _runtimeFrameTick.asStateFlow()
+
+  private val _shellState = MutableStateFlow(ShellScreenState())
+  val shellState: StateFlow<ShellScreenState> = _shellState.asStateFlow()
+
+  private var runtimeJob: Job? = null
+  private var secondaryJob: Job? = null
   private var bootJob: Job? = null
   private var nextLogId = 1L
+
+  private var activeLoveRuntime: Love2dRuntime? = null
+  private var activePygameRuntime: PygameMiniRuntime? = null
+  private var activeShellRuntime: ShellScriptRuntime? = null
 
   init {
     val prefs = repository.loadPreferences()
@@ -84,7 +102,7 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun launchApp(app: AnbernicAppEntry, playBoot: Boolean = true) {
-    chip8Job?.cancel()
+    stopActiveRuntimes()
     bootJob?.cancel()
 
     _uiState.update {
@@ -98,14 +116,18 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
     }
 
     persistPrefs()
-    appendLog(LogLevel.INFO, "Mounting [${app.type.badge}] ${app.name} (${app.sourceFileName})")
+    appendLog(LogLevel.INFO, "Launching [${app.type.badge}] ${app.name} (${app.entryFile})")
 
     if (playBoot && _uiState.value.soundEnabled) {
       buzzer.playTone(freqHz = 660.0, durationMs = 55, volumeScale = _uiState.value.volumeLevel / 100f)
     }
 
-    if (app.type == AnbernicAppType.CHIP8_ROM) {
-      startChip8App(app)
+    when (app.type) {
+      AnbernicAppType.CHIP8_ROM -> startChip8App(app)
+      AnbernicAppType.LOVE2D_LUA -> startLove2dApp(app)
+      AnbernicAppType.PYTHON_PYGAME -> startPygameApp(app)
+      AnbernicAppType.SHELL_SCRIPT -> startShellScriptApp(app)
+      AnbernicAppType.WEB_BUNDLE, AnbernicAppType.ANBERNIC_PACKAGE -> Unit
     }
 
     if (playBoot) {
@@ -120,6 +142,71 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
   fun restartActiveApp() {
     val current = _uiState.value.activeApp ?: return
     launchApp(current, playBoot = true)
+  }
+
+  private fun stopActiveRuntimes() {
+    runtimeJob?.cancel()
+    secondaryJob?.cancel()
+    activePygameRuntime?.stop()
+    activeLoveRuntime = null
+    activePygameRuntime = null
+    activeShellRuntime = null
+    _runtimeBitmap.value = null
+  }
+
+  private fun startLove2dApp(app: AnbernicAppEntry) {
+    val dir = File(app.localDirPath)
+    val love = Love2dRuntime(dir, app.entryFile, ::appendLog)
+    activeLoveRuntime = love
+    runtimeJob =
+      viewModelScope.launch(Dispatchers.Default) {
+        love.start()
+        _runtimeBitmap.value = love.getDisplayBitmap()
+        _runtimeFrameTick.value = System.nanoTime()
+        var lastNs = System.nanoTime()
+        while (isActive) {
+          val nowNs = System.nanoTime()
+          val dt = (nowNs - lastNs) / 1_000_000_000f
+          lastNs = nowNs
+          if (!_uiState.value.lidClosed && !_uiState.value.isBooting) {
+            _runtimeBitmap.value = love.stepFrame(dt)
+            _runtimeFrameTick.value = nowNs
+          }
+          delay(16L)
+        }
+      }
+  }
+
+  private fun startPygameApp(app: AnbernicAppEntry) {
+    val dir = File(app.localDirPath)
+    val py = PygameMiniRuntime(dir, app.entryFile, ::appendLog)
+    activePygameRuntime = py
+    _runtimeBitmap.value = py.getDisplayBitmap()
+
+    runtimeJob =
+      viewModelScope.launch(Dispatchers.Default) {
+        py.runBlocking()
+        _runtimeBitmap.value = py.getDisplayBitmap()
+        _runtimeFrameTick.value = System.nanoTime()
+      }
+
+    secondaryJob =
+      viewModelScope.launch(Dispatchers.Default) {
+        while (isActive) {
+          if (!_uiState.value.lidClosed) {
+            _runtimeBitmap.value = py.getDisplayBitmap()
+            _runtimeFrameTick.value = System.nanoTime()
+          }
+          delay(16L)
+        }
+      }
+  }
+
+  private fun startShellScriptApp(app: AnbernicAppEntry) {
+    val dir = File(app.localDirPath)
+    val sh = ShellScriptRuntime(dir, app.launchScript, ::appendLog)
+    activeShellRuntime = sh
+    _shellState.value = sh.start()
   }
 
   private fun startChip8App(app: AnbernicAppEntry) {
@@ -139,7 +226,7 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
         cycles = chip8.totalCycles,
       )
 
-    chip8Job =
+    runtimeJob =
       viewModelScope.launch(Dispatchers.Default) {
         while (isActive) {
           if (!_uiState.value.lidClosed && !_uiState.value.isBooting) {
@@ -181,6 +268,12 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
       state.copy(pressedButtons = updated, volumeLevel = nextVol)
     }
 
+    activeLoveRuntime?.onButtonEvent(button, isDown)
+    activePygameRuntime?.onButtonEvent(button, isDown)
+    if (isDown) {
+      activeShellRuntime?.let { _shellState.value = it.handleButton(button) }
+    }
+
     _buttonEvents.tryEmit(ButtonDispatchEvent(button, isDown))
     if (isDown) {
       appendLog(LogLevel.INPUT, "${button.label} -> ${button.webCode} (${button.sdlName})")
@@ -198,16 +291,16 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
-  fun importAppFromUri(uri: Uri) {
+  fun importAppFromUri(uri: android.net.Uri) {
     viewModelScope.launch(Dispatchers.IO) {
       val result = repository.importApp(uri)
       result
         .onSuccess { entry ->
           val all = repository.loadAllApps()
           _uiState.update {
-            it.copy(apps = all, importMessage = "Loaded ${entry.name} (${entry.type.badge})")
+            it.copy(apps = all, importMessage = "Running ${entry.name} (${entry.type.badge})")
           }
-          appendLog(LogLevel.INFO, "Imported package: ${entry.sourceFileName} -> ${entry.name}")
+          appendLog(LogLevel.INFO, "Imported: ${entry.sourceFileName} -> ${entry.type.badge} (${entry.entryFile})")
           launchApp(entry, playBoot = true)
         }
         .onFailure { err ->
@@ -309,7 +402,7 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
 
   override fun onCleared() {
     super.onCleared()
-    chip8Job?.cancel()
+    stopActiveRuntimes()
     bootJob?.cancel()
   }
 }

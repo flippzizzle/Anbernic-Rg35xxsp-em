@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
@@ -13,6 +14,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -43,12 +45,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.engine.BuiltInApps
+import com.example.engine.ShellScreenState
 import com.example.engine.WebBridgeHtmlInjector
 import com.example.model.AnbernicAppEntry
 import com.example.model.AnbernicAppType
@@ -78,6 +84,9 @@ fun VirtualScreenHost(
   volumeLevel: Int,
   pressedButtons: Set<SpButton>,
   chip8Frame: Chip8FrameSnapshot,
+  runtimeBitmap: Bitmap?,
+  runtimeFrameTick: Long,
+  shellState: ShellScreenState,
   buttonEvents: SharedFlow<ButtonDispatchEvent>,
   onLog: (LogLevel, String) -> Unit,
   modifier: Modifier = Modifier,
@@ -98,6 +107,20 @@ fun VirtualScreenHost(
             launchNonce = appLaunchNonce,
             buttonEvents = buttonEvents,
             onLog = onLog,
+            modifier = Modifier.fillMaxSize(),
+          )
+        }
+        AnbernicAppType.LOVE2D_LUA, AnbernicAppType.PYTHON_PYGAME -> {
+          BitmapRuntimeScreen(
+            bitmap = runtimeBitmap,
+            frameTick = runtimeFrameTick,
+            modifier = Modifier.fillMaxSize(),
+          )
+        }
+        AnbernicAppType.SHELL_SCRIPT -> {
+          ShellScriptScreen(
+            app = activeApp,
+            shellState = shellState,
             modifier = Modifier.fillMaxSize(),
           )
         }
@@ -129,10 +152,8 @@ fun VirtualScreenHost(
       }
     }
 
-    // Optical Display Filter Overlay (non-blocking)
     DisplayFilterOverlay(filter = displayFilter, modifier = Modifier.fillMaxSize())
 
-    // Minimal Hardware HUD Overlay
     if (showFpsHud && !isBooting && !lidClosed) {
       Row(
         modifier =
@@ -160,7 +181,6 @@ fun VirtualScreenHost(
       }
     }
 
-    // Retro Boot Splash Overlay
     AnimatedVisibility(
       visible = isBooting,
       enter = fadeIn(),
@@ -191,7 +211,6 @@ fun VirtualScreenHost(
       }
     }
 
-    // Sleep Screen when Clamshell Lid is Closed
     if (lidClosed) {
       Box(
         modifier = Modifier.fillMaxSize().background(Color.Black),
@@ -204,6 +223,143 @@ fun VirtualScreenHost(
           color = Color(0xFF334155),
         )
       }
+    }
+  }
+}
+
+@Composable
+private fun BitmapRuntimeScreen(
+  bitmap: Bitmap?,
+  frameTick: Long,
+  modifier: Modifier = Modifier,
+) {
+  Box(modifier = modifier.background(Color.Black), contentAlignment = Alignment.Center) {
+    if (bitmap != null) {
+      val img = remember(bitmap, frameTick) {
+        synchronized(bitmap) {
+          bitmap.copy(Bitmap.Config.ARGB_8888, false).asImageBitmap()
+        }
+      }
+      Image(
+        bitmap = img,
+        contentDescription = "640x480 runtime display",
+        contentScale = ContentScale.FillBounds,
+        filterQuality = FilterQuality.None,
+        modifier = Modifier.fillMaxSize(),
+      )
+    } else {
+      Text(
+        text = "STARTING RUNTIME...",
+        fontFamily = JetBrainsMonoFontFamily,
+        fontSize = 11.sp,
+        color = AccentCyan,
+      )
+    }
+  }
+}
+
+@Composable
+private fun ShellScriptScreen(
+  app: AnbernicAppEntry,
+  shellState: ShellScreenState,
+  modifier: Modifier = Modifier,
+) {
+  val scrollState = rememberScrollState()
+  Column(
+    modifier =
+      modifier
+        .background(Color(0xFF060A12))
+        .padding(10.dp),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = "SH // ${app.entryFile}",
+        fontFamily = JetBrainsMonoFontFamily,
+        fontSize = 10.sp,
+        color = AccentEmerald,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Text(
+        text = if (shellState.isRunning) "RUNNING" else "EXIT ${shellState.exitCode ?: 0}",
+        fontFamily = JetBrainsMonoFontFamily,
+        fontSize = 9.sp,
+        color = if (shellState.isRunning) AccentCyan else AccentAmber,
+      )
+    }
+    Spacer(modifier = Modifier.height(6.dp))
+
+    if (shellState.menuOptions.isNotEmpty()) {
+      Column(
+        modifier =
+          Modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color(0xFF0E1729))
+            .border(1.5.dp, AccentCyan, RoundedCornerShape(6.dp))
+            .padding(10.dp),
+      ) {
+        Text(
+          text = shellState.menuTitle ?: "SELECT OPTION",
+          fontFamily = JetBrainsMonoFontFamily,
+          fontSize = 12.sp,
+          fontWeight = FontWeight.Bold,
+          color = AccentCyan,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        shellState.menuOptions.forEachIndexed { idx, (key, label) ->
+          val sel = idx == shellState.selectedMenuIndex
+          Row(
+            modifier =
+              Modifier
+                .fillMaxWidth()
+                .background(if (sel) AccentCyan.copy(alpha = 0.25f) else Color.Transparent)
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+          ) {
+            Text(
+              text = if (sel) "▶ [$key] $label" else "  [$key] $label",
+              fontFamily = JetBrainsMonoFontFamily,
+              fontSize = 11.sp,
+              color = if (sel) Color.White else Color(0xFFCBD5E1),
+            )
+          }
+        }
+        Spacer(modifier = Modifier.weight(1f))
+        Text(
+          text = "[UP/DN] Move  [A] Confirm  [B] Cancel",
+          fontFamily = JetBrainsMonoFontFamily,
+          fontSize = 9.sp,
+          color = AccentAmber,
+        )
+      }
+    } else {
+      Column(
+        modifier =
+          Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .verticalScroll(scrollState),
+      ) {
+        shellState.lines.forEach { line ->
+          Text(
+            text = line,
+            fontFamily = JetBrainsMonoFontFamily,
+            fontSize = 11.sp,
+            color = Color(0xFFE2E8F0),
+            lineHeight = 15.sp,
+          )
+        }
+      }
+      Text(
+        text = "Press [A] or [START] to re-run script",
+        fontFamily = JetBrainsMonoFontFamily,
+        fontSize = 9.sp,
+        color = Color(0xFF64748B),
+      )
     }
   }
 }
@@ -297,14 +453,17 @@ private fun WebBundleScreen(
               }
 
               val rootDir = File(app.localDirPath)
-              val targetFile = File(rootDir, relPath)
-              if (
-                !targetFile.canonicalPath.startsWith(rootDir.canonicalPath) ||
-                  !targetFile.exists() ||
-                  !targetFile.isFile
-              ) {
-                return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
-              }
+              val entryDir = File(rootDir, app.entryFile).parentFile ?: rootDir
+              val candidateRoot = File(rootDir, relPath)
+              val candidateEntryDir = File(entryDir, relPath)
+              val targetFile =
+                when {
+                  candidateRoot.canonicalPath.startsWith(rootDir.canonicalPath) && candidateRoot.exists() && candidateRoot.isFile -> candidateRoot
+                  candidateEntryDir.canonicalPath.startsWith(rootDir.canonicalPath) && candidateEntryDir.exists() && candidateEntryDir.isFile -> candidateEntryDir
+                  else -> null
+                }
+                  ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+
               val mime = guessMimeType(targetFile.name)
               return if (mime == "text/html") {
                 val injected = WebBridgeHtmlInjector.injectIntoHtml(targetFile.readText())
@@ -386,7 +545,7 @@ private fun AnbernicPackageSimScreen(
   modifier: Modifier = Modifier,
 ) {
   var activeTab by remember(app.id) { mutableIntStateOf(0) }
-  val tabs = listOf("OS PREVIEW", "LAUNCH.SH", "FILES", "GPTOKEYB")
+  val tabs = listOf("SUMMARY", "LAUNCH.SH", "FILES", "GPTOKEYB")
   val scrollState = rememberScrollState()
 
   LaunchedEffect(buttonEvents, app.id) {
@@ -413,7 +572,6 @@ private fun AnbernicPackageSimScreen(
         .background(Color(0xFF0B111C))
         .padding(10.dp),
   ) {
-    // CFW Header Bar
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.SpaceBetween,
@@ -438,7 +596,6 @@ private fun AnbernicPackageSimScreen(
 
     Spacer(modifier = Modifier.height(6.dp))
 
-    // Tab strip
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
       tabs.forEachIndexed { idx, label ->
         val selected = idx == activeTab
@@ -481,30 +638,23 @@ private fun AnbernicPackageSimScreen(
       when (activeTab) {
         0 -> {
           Text(
-            text = "ANBERNIC CFW PACKAGE SUMMARY",
+            text = "NATIVE / ELF PACKAGE DETECTED",
             fontFamily = JetBrainsMonoFontFamily,
             fontSize = 10.sp,
-            color = AccentEmerald,
+            color = AccentAmber,
           )
           Spacer(modifier = Modifier.height(4.dp))
           Text(
-            text = "Source: ${app.sourceFileName}\nEntry: ${app.entryFile.ifBlank { "N/A" }}\nRuntime: ${app.detectedBindings.joinToString(", ")}\n\n${app.description}",
+            text = "Source: ${app.sourceFileName}\nEntry: ${app.entryFile.ifBlank { "N/A" }}\nDetected: ${app.detectedBindings.joinToString(", ")}\n\n${app.description}",
             fontFamily = JetBrainsMonoFontFamily,
             fontSize = 10.sp,
             color = Color(0xFFE2E8F0),
             lineHeight = 14.sp,
           )
-          Spacer(modifier = Modifier.height(8.dp))
-          Text(
-            text = "Press [A] to simulate CFW launch log. Use [UP/DN] to scroll.",
-            fontFamily = JetBrainsMonoFontFamily,
-            fontSize = 9.sp,
-            color = AccentAmber,
-          )
         }
         1 -> {
           Text(
-            text = app.launchScript.ifBlank { "# No .sh / .lua / .py script content found." },
+            text = app.launchScript.ifBlank { "# No .sh script content found." },
             fontFamily = JetBrainsMonoFontFamily,
             fontSize = 10.sp,
             color = Color(0xFFCBD5E1),
@@ -512,22 +662,13 @@ private fun AnbernicPackageSimScreen(
           )
         }
         2 -> {
-          if (app.packageFiles.isEmpty()) {
+          app.packageFiles.forEach { f ->
             Text(
-              text = "Single file: ${app.sourceFileName}",
+              text = "├─ $f",
               fontFamily = JetBrainsMonoFontFamily,
               fontSize = 10.sp,
               color = Color(0xFFCBD5E1),
             )
-          } else {
-            app.packageFiles.forEach { f ->
-              Text(
-                text = "├─ $f",
-                fontFamily = JetBrainsMonoFontFamily,
-                fontSize = 10.sp,
-                color = Color(0xFFCBD5E1),
-              )
-            }
           }
         }
         3 -> {

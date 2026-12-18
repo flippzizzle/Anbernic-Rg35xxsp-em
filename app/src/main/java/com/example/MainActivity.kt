@@ -125,6 +125,9 @@ class MainActivity : ComponentActivity() {
 private fun SpAppLabRoot(viewModel: EmulatorViewModel) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   val chip8Frame by viewModel.chip8Frame.collectAsStateWithLifecycle()
+  val runtimeBitmap by viewModel.runtimeBitmap.collectAsStateWithLifecycle()
+  val runtimeFrameTick by viewModel.runtimeFrameTick.collectAsStateWithLifecycle()
+  val shellState by viewModel.shellState.collectAsStateWithLifecycle()
   val snackbarHostState = remember { SnackbarHostState() }
 
   var showLibrarySheet by remember { mutableStateOf(false) }
@@ -185,6 +188,9 @@ private fun SpAppLabRoot(viewModel: EmulatorViewModel) {
       Rg35xxSpConsole(
         state = state,
         chip8Frame = chip8Frame,
+        runtimeBitmap = runtimeBitmap,
+        runtimeFrameTick = runtimeFrameTick,
+        shellState = shellState,
         buttonEvents = viewModel.buttonEvents,
         onButtonState = viewModel::setButtonState,
         onDpadDirections = viewModel::setDpadDirections,

@@ -36,8 +36,11 @@ enum class SpButton(
 
 enum class AnbernicAppType(val badge: String) {
   WEB_BUNDLE("HTML5 / CANVAS"),
+  LOVE2D_LUA("LÖVE2D / LUA"),
+  PYTHON_PYGAME("PYTHON / PYGAME"),
+  SHELL_SCRIPT("SHELL / TUI"),
   CHIP8_ROM("CHIP-8 VM"),
-  ANBERNIC_PACKAGE("SH / OS PKG"),
+  ANBERNIC_PACKAGE("NATIVE / ELF PKG"),
 }
 
 enum class DisplayFilter(val label: String) {
