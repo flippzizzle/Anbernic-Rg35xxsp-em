@@ -522,6 +522,141 @@ class SpDisplayBackend(
     return id
   }
 
+  fun loadImageSurfaceBytes(data: ByteArray): Int {
+    if (data.isEmpty()) return 0
+    val decoded = BitmapFactory.decodeByteArray(data, 0, data.size) ?: return 0
+    val mutable = decoded.copy(Bitmap.Config.ARGB_8888, true)
+    if (decoded != mutable) decoded.recycle()
+    val id = nextId.incrementAndGet()
+    surfaces[id] = SurfaceHolder(mutable)
+    return id
+  }
+
+  fun saveSurfaceBmp(surfId: Int, path: String): Boolean {
+    val s = surfaces[surfId] ?: return false
+    val outFile = File(path)
+    return runCatching {
+      outFile.parentFile?.mkdirs()
+      if (path.endsWith(".png", ignoreCase = true)) {
+        outFile.outputStream().use { s.bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+      } else {
+        // Write standard 32-bit uncompressed BGRA BMP (top-down via negative height)
+        val w = s.bitmap.width
+        val h = s.bitmap.height
+        val rowSize = w * 4
+        val imgSize = rowSize * h
+        val fileSize = 54 + imgSize
+        val buf = java.nio.ByteBuffer.allocate(fileSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        buf.put('B'.code.toByte()).put('M'.code.toByte())
+        buf.putInt(fileSize)
+        buf.putInt(0)
+        buf.putInt(54)
+        buf.putInt(40)
+        buf.putInt(w)
+        buf.putInt(-h)
+        buf.putShort(1)
+        buf.putShort(32)
+        buf.putInt(0)
+        buf.putInt(imgSize)
+        buf.putInt(2835).putInt(2835)
+        buf.putInt(0).putInt(0)
+        val pixels = IntArray(w * h)
+        s.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        for (px in pixels) {
+          buf.put(Color.blue(px).toByte())
+          buf.put(Color.green(px).toByte())
+          buf.put(Color.red(px).toByte())
+          buf.put(Color.alpha(px).toByte())
+        }
+        outFile.writeBytes(buf.array())
+      }
+      true
+    }.getOrDefault(false)
+  }
+
+  fun readPixels(
+    hasRect: Boolean,
+    rx: Int,
+    ry: Int,
+    rw: Int,
+    rh: Int,
+    format: Int,
+    rawPitch: Int,
+  ): ByteArray {
+    val (_, bmp) = activeCanvasAndSize()
+    val x = if (hasRect) rx.coerceIn(0, bmp.width - 1) else 0
+    val y = if (hasRect) ry.coerceIn(0, bmp.height - 1) else 0
+    val w = if (hasRect) rw.coerceIn(1, bmp.width - x) else bmp.width
+    val h = if (hasRect) rh.coerceIn(1, bmp.height - y) else bmp.height
+    val bpp = when (format) {
+      SDL_PIXELFORMAT_RGB565 -> 2
+      SDL_PIXELFORMAT_RGB24 -> 3
+      else -> 4
+    }
+    val pitch = if (rawPitch > 0) rawPitch else w * bpp
+    val pixels = IntArray(w * h)
+    synchronized(this) {
+      bmp.getPixels(pixels, 0, w, x, y, w, h)
+    }
+    val out = ByteArray(pitch * h)
+    for (row in 0 until h) {
+      val rowStart = row * pitch
+      for (col in 0 until w) {
+        val c = pixels[row * w + col]
+        val r = Color.red(c)
+        val g = Color.green(c)
+        val b = Color.blue(c)
+        val a = Color.alpha(c)
+        val i = rowStart + col * bpp
+        if (i + bpp > out.size) break
+        when (format) {
+          SDL_PIXELFORMAT_RGB565 -> {
+            val v = ((r shr 3) shl 11) or ((g shr 2) shl 5) or (b shr 3)
+            out[i] = (v and 0xFF).toByte()
+            out[i + 1] = ((v shr 8) and 0xFF).toByte()
+          }
+          SDL_PIXELFORMAT_RGB24 -> {
+            out[i] = r.toByte()
+            out[i + 1] = g.toByte()
+            out[i + 2] = b.toByte()
+          }
+          SDL_PIXELFORMAT_RGBA8888 -> {
+            out[i] = a.toByte()
+            out[i + 1] = b.toByte()
+            out[i + 2] = g.toByte()
+            out[i + 3] = r.toByte()
+          }
+          SDL_PIXELFORMAT_ABGR8888 -> {
+            out[i] = r.toByte()
+            out[i + 1] = g.toByte()
+            out[i + 2] = b.toByte()
+            out[i + 3] = a.toByte()
+          }
+          SDL_PIXELFORMAT_BGRA8888 -> {
+            out[i] = a.toByte()
+            out[i + 1] = r.toByte()
+            out[i + 2] = g.toByte()
+            out[i + 3] = b.toByte()
+          }
+          SDL_PIXELFORMAT_RGB888 -> {
+            out[i] = b.toByte()
+            out[i + 1] = g.toByte()
+            out[i + 2] = r.toByte()
+            out[i + 3] = 0xFF.toByte()
+          }
+          else -> {
+            // ARGB8888 little-endian: [B, G, R, A]
+            out[i] = b.toByte()
+            out[i + 1] = g.toByte()
+            out[i + 2] = r.toByte()
+            out[i + 3] = a.toByte()
+          }
+        }
+      }
+    }
+    return out
+  }
+
   fun setSurfaceColorKey(id: Int, enabled: Boolean, r: Int, g: Int, b: Int) {
     val s = surfaces[id] ?: return
     if (!enabled) {

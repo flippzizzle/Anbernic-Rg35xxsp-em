@@ -353,6 +353,14 @@ class _SdlBridgeState:
         self.surface_sizes: Dict[int, Tuple[int, int]] = {}
         self.keystate_buf = (ctypes.c_uint8 * 512)()
         self.hints: Dict[str, str] = {}
+        self.rwops: Dict[int, Dict[str, Any]] = {}
+        self.next_rw_id = 500
+        self.locked_textures: Dict[int, Tuple[Any, int, int, int, int, int]] = {}
+        self.next_user_event = 0x8000
+        self.pushed_events: list = []
+        self.clipboard: bytes = b""
+        self.render_target: int = 0
+        self.audio_warned: bool = False
 
     def check_stop(self) -> None:
         if self.backend.isStopRequested():
@@ -591,6 +599,305 @@ class _SdlBridgeState:
             )
             return 0
 
+        def _infer_format(depth: int, rm: int, gm: int, bm: int, am: int) -> int:
+            if depth == 16:
+                return SDL_PIXELFORMAT_RGB565
+            if depth == 24:
+                return SDL_PIXELFORMAT_RGB24
+            if rm == 0x00FF0000 and gm == 0x0000FF00 and bm == 0x000000FF:
+                return SDL_PIXELFORMAT_ARGB8888 if am != 0 else SDL_PIXELFORMAT_RGB888
+            if rm == 0xFF000000 and gm == 0x00FF0000 and bm == 0x0000FF00:
+                return SDL_PIXELFORMAT_RGBA8888
+            if rm == 0x000000FF and gm == 0x0000FF00 and bm == 0x00FF0000:
+                return SDL_PIXELFORMAT_ABGR8888
+            if rm == 0x0000FF00 and gm == 0x00FF0000 and bm == 0xFF000000:
+                return SDL_PIXELFORMAT_BGRA8888
+            return SDL_PIXELFORMAT_ABGR8888
+
+        def _create_rgb_surface_from(
+            pixels: Any, w: Any, h: Any, depth: Any, pitch: Any,
+            rm: Any, gm: Any, bm: Any, am: Any,
+        ) -> int:
+            wi, hi = max(1, _read_int(w, 1)), max(1, _read_int(h, 1))
+            di = _read_int(depth, 32)
+            rmi, gmi, bmi, ami = _read_int(rm) & 0xFFFFFFFF, _read_int(gm) & 0xFFFFFFFF, _read_int(bm) & 0xFFFFFFFF, _read_int(am) & 0xFFFFFFFF
+            fmt = _infer_format(di, rmi, gmi, bmi, ami)
+            bpp = 2 if di == 16 else (3 if di == 24 else 4)
+            p_bytes = _read_int(pitch, wi * bpp)
+            sid = int(b.createSurface(wi, hi))
+            self.surface_sizes[sid] = (wi, hi)
+            if not _is_null_ptr(pixels) and p_bytes > 0:
+                raw = _read_pixel_bytes(pixels, p_bytes * hi)
+                if di == 32 and ami == 0 and fmt == SDL_PIXELFORMAT_ABGR8888 and len(raw) >= 4:
+                    ba = bytearray(raw)
+                    for idx in range(3, len(ba), 4):
+                        ba[idx] = 0xFF
+                    raw = bytes(ba)
+                b.updateSurfaceBytes(sid, raw, p_bytes, fmt)
+            return sid
+
+        def _create_rgb_surface_with_format_from(
+            pixels: Any, w: Any, h: Any, depth: Any, pitch: Any, fmt: Any,
+        ) -> int:
+            wi, hi = max(1, _read_int(w, 1)), max(1, _read_int(h, 1))
+            fi = _read_int(fmt, SDL_PIXELFORMAT_ARGB8888)
+            bpp = 2 if fi == SDL_PIXELFORMAT_RGB565 else (3 if fi == SDL_PIXELFORMAT_RGB24 else 4)
+            p_bytes = _read_int(pitch, wi * bpp)
+            sid = int(b.createSurface(wi, hi))
+            self.surface_sizes[sid] = (wi, hi)
+            if not _is_null_ptr(pixels) and p_bytes > 0:
+                raw = _read_pixel_bytes(pixels, p_bytes * hi)
+                b.updateSurfaceBytes(sid, raw, p_bytes, fi)
+            return sid
+
+        def _set_color_key(surf: Any, flag: Any, key: Any) -> int:
+            sid = _extract_handle(surf)
+            enabled = _read_int(flag, 0) != 0
+            k = _read_int(key, 0) & 0xFFFFFFFF
+            r = (k >> 16) & 0xFF
+            g = (k >> 8) & 0xFF
+            bl = k & 0xFF
+            b.setSurfaceColorKey(sid, enabled, r, g, bl)
+            return 0
+
+        def _rw_from_file(path: Any, mode: Any = b"rb") -> int:
+            p = _read_c_string(path)
+            if not p:
+                self.last_error = b"SDL_RWFromFile: empty path"
+                return 0
+            abs_p = os.path.abspath(p)
+            m = _read_c_string(mode) or "rb"
+            if "r" in m and "+" not in m and not os.path.exists(abs_p):
+                self.last_error = f"Couldn't open {abs_p}".encode("utf-8")
+                return 0
+            rw_id = self.next_rw_id
+            self.next_rw_id += 1
+            self.rwops[rw_id] = {"kind": "file", "path": abs_p, "mode": m, "pos": 0}
+            return rw_id
+
+        def _rw_from_mem(mem: Any, size: Any) -> int:
+            sz = max(0, _read_int(size, 0))
+            data = _read_pixel_bytes(mem, sz) if sz > 0 and not _is_null_ptr(mem) else b""
+            rw_id = self.next_rw_id
+            self.next_rw_id += 1
+            self.rwops[rw_id] = {"kind": "mem", "data": bytearray(data), "pos": 0}
+            return rw_id
+
+        def _rw_close(rw: Any) -> int:
+            self.rwops.pop(_extract_handle(rw), None)
+            return 0
+
+        def _rw_size(rw: Any) -> int:
+            entry = self.rwops.get(_extract_handle(rw))
+            if not entry:
+                return -1
+            if entry["kind"] == "mem":
+                return len(entry["data"])
+            try:
+                return os.path.getsize(entry["path"])
+            except OSError:
+                return -1
+
+        def _rw_read(rw: Any, dst_ptr: Any, size: Any, maxnum: Any) -> int:
+            entry = self.rwops.get(_extract_handle(rw))
+            if not entry:
+                return 0
+            sz = max(0, _read_int(size, 1))
+            n = max(0, _read_int(maxnum, 0))
+            want = sz * n
+            if want == 0:
+                return 0
+            if entry["kind"] == "mem":
+                pos = entry["pos"]
+                chunk = bytes(entry["data"][pos:pos + want])
+                entry["pos"] = pos + len(chunk)
+            else:
+                try:
+                    with open(entry["path"], "rb") as f:
+                        f.seek(entry["pos"])
+                        chunk = f.read(want)
+                        entry["pos"] += len(chunk)
+                except OSError:
+                    return 0
+            if chunk and not _is_null_ptr(dst_ptr):
+                obj = _unwrap_ptr(dst_ptr)
+                if isinstance(obj, (ctypes.Array, ctypes.Structure, ctypes.Union)):
+                    ctypes.memmove(ctypes.addressof(obj), chunk, min(len(chunk), ctypes.sizeof(obj)))
+                elif isinstance(dst_ptr, int) and dst_ptr != 0:
+                    ctypes.memmove(dst_ptr, chunk, len(chunk))
+                elif isinstance(dst_ptr, ctypes.c_void_p) and dst_ptr.value:
+                    ctypes.memmove(dst_ptr.value, chunk, len(chunk))
+            return len(chunk) // sz if sz > 0 else 0
+
+        def _rw_seek(rw: Any, offset: Any, whence: Any) -> int:
+            entry = self.rwops.get(_extract_handle(rw))
+            if not entry:
+                return -1
+            off = _read_int(offset, 0)
+            wh = _read_int(whence, 0)
+            total = _rw_size(rw)
+            if wh == 0:
+                entry["pos"] = max(0, off)
+            elif wh == 1:
+                entry["pos"] = max(0, entry["pos"] + off)
+            elif wh == 2 and total >= 0:
+                entry["pos"] = max(0, total + off)
+            return entry["pos"]
+
+        def _load_bmp_rw(rw: Any, freesrc: Any = 0) -> int:
+            rw_id = _extract_handle(rw)
+            entry = self.rwops.get(rw_id)
+            sid = 0
+            if entry:
+                if entry["kind"] == "file":
+                    sid = int(b.loadImageSurface(entry["path"]))
+                else:
+                    sid = int(b.loadImageSurfaceBytes(bytes(entry["data"])))
+                if _read_int(freesrc, 0) != 0:
+                    self.rwops.pop(rw_id, None)
+            if sid == 0:
+                self.last_error = b"SDL_LoadBMP_RW: failed to decode image"
+            else:
+                sz = b.getSurfaceSize(sid)
+                self.surface_sizes[sid] = (int(sz[0]), int(sz[1]))
+            return sid
+
+        def _save_bmp_rw(surf: Any, rw: Any, freedst: Any = 0) -> int:
+            sid = _extract_handle(surf)
+            rw_id = _extract_handle(rw)
+            entry = self.rwops.get(rw_id)
+            ok = False
+            if entry and entry["kind"] == "file":
+                ok = bool(b.saveSurfaceBmp(sid, entry["path"]))
+                if _read_int(freedst, 0) != 0:
+                    self.rwops.pop(rw_id, None)
+            return 0 if ok else -1
+
+        def _render_read_pixels(ren: Any, rect_p: Any, fmt: Any, pixels: Any, pitch: Any) -> int:
+            r = _read_rect(rect_p)
+            fi = _read_int(fmt, SDL_PIXELFORMAT_ARGB8888)
+            p_bytes = _read_int(pitch, 0)
+            raw = bytes(b.readPixels(
+                r is not None,
+                r[0] if r else 0,
+                r[1] if r else 0,
+                r[2] if r else self.logical_w,
+                r[3] if r else self.logical_h,
+                fi,
+                p_bytes,
+            ))
+            if raw and not _is_null_ptr(pixels):
+                obj = _unwrap_ptr(pixels)
+                if isinstance(obj, (ctypes.Array, ctypes.Structure, ctypes.Union)):
+                    ctypes.memmove(ctypes.addressof(obj), raw, min(len(raw), ctypes.sizeof(obj)))
+                elif isinstance(pixels, ctypes.c_void_p) and pixels.value:
+                    ctypes.memmove(pixels.value, raw, len(raw))
+                elif isinstance(pixels, int) and pixels != 0:
+                    ctypes.memmove(pixels, raw, len(raw))
+            return 0
+
+        def _lock_texture(tex: Any, rect_p: Any, pixels_pp: Any, pitch_p: Any) -> int:
+            tid = _extract_handle(tex)
+            r = _read_rect(rect_p)
+            info = b.queryTexture(tid)
+            fmt = self.tex_formats.get(tid, SDL_PIXELFORMAT_ARGB8888)
+            tw, th = int(info[1]), int(info[2])
+            x, y, w, h = r if r else (0, 0, tw, th)
+            bpp = 2 if fmt == SDL_PIXELFORMAT_RGB565 else (3 if fmt == SDL_PIXELFORMAT_RGB24 else 4)
+            p_bytes = w * bpp
+            buf = (ctypes.c_uint8 * (p_bytes * h))()
+            self.locked_textures[tid] = (buf, x, y, w, h, p_bytes)
+            _write_out_int(pitch_p, p_bytes)
+            target = _unwrap_ptr(pixels_pp)
+            if target is not None and hasattr(target, "value"):
+                target.value = ctypes.addressof(buf)
+            return 0
+
+        def _unlock_texture(tex: Any) -> None:
+            tid = _extract_handle(tex)
+            locked = self.locked_textures.pop(tid, None)
+            if not locked:
+                return
+            buf, x, y, w, h, p_bytes = locked
+            fmt = self.tex_formats.get(tid, SDL_PIXELFORMAT_ARGB8888)
+            raw = ctypes.string_at(ctypes.addressof(buf), p_bytes * h)
+            b.updateTextureBytes(tid, True, x, y, w, h, raw, p_bytes, fmt)
+
+        def _render_draw_lines(ren: Any, pts_ptr: Any, count: Any) -> int:
+            n = _read_int(count, 0)
+            arr = _unwrap_ptr(pts_ptr)
+            for i in range(max(0, n - 1)):
+                p1, p2 = arr[i], arr[i + 1]
+                b.drawLine(float(p1.x), float(p1.y), float(p2.x), float(p2.y), self.draw_r, self.draw_g, self.draw_b, self.draw_a, 1.0)
+            return 0
+
+        def _render_draw_points(ren: Any, pts_ptr: Any, count: Any) -> int:
+            n = _read_int(count, 0)
+            arr = _unwrap_ptr(pts_ptr)
+            for i in range(max(0, n)):
+                p = arr[i]
+                b.drawPoint(float(p.x), float(p.y), self.draw_r, self.draw_g, self.draw_b, self.draw_a)
+            return 0
+
+        def _render_draw_rects(ren: Any, rects_ptr: Any, count: Any) -> int:
+            n = _read_int(count, 0)
+            arr = _unwrap_ptr(rects_ptr)
+            for i in range(max(0, n)):
+                r = _read_rect(arr[i])
+                if r is not None:
+                    b.drawRect(float(r[0]), float(r[1]), float(r[2]), float(r[3]), self.draw_r, self.draw_g, self.draw_b, self.draw_a, 1.0)
+            return 0
+
+        def _get_rgb(pixel: Any, fmt: Any, r_p: Any, g_p: Any, b_p: Any) -> None:
+            px = _read_int(pixel, 0) & 0xFFFFFFFF
+            _write_out_int(r_p, (px >> 16) & 0xFF)
+            _write_out_int(g_p, (px >> 8) & 0xFF)
+            _write_out_int(b_p, px & 0xFF)
+
+        def _get_rgba(pixel: Any, fmt: Any, r_p: Any, g_p: Any, b_p: Any, a_p: Any) -> None:
+            px = _read_int(pixel, 0) & 0xFFFFFFFF
+            _write_out_int(r_p, (px >> 16) & 0xFF)
+            _write_out_int(g_p, (px >> 8) & 0xFF)
+            _write_out_int(b_p, px & 0xFF)
+            _write_out_int(a_p, (px >> 24) & 0xFF)
+
+        def _push_event(ev_p: Any) -> int:
+            obj = _unwrap_ptr(ev_p)
+            ev_type = int(getattr(obj, "type", 0)) if obj is not None else 0
+            if isinstance(obj, (ctypes.Structure, ctypes.Union)):
+                raw = ctypes.string_at(ctypes.addressof(obj), min(56, ctypes.sizeof(obj)))
+                self.pushed_events.append(("raw", raw))
+            else:
+                self.pushed_events.append(("arr", [ev_type, 0, 0, 0, 0, 0, 0, 0]))
+            return 1
+
+        def _poll_event_with_pushed(ev_ptr: Any = None) -> int:
+            self.check_stop()
+            if self.pushed_events:
+                kind, payload = self.pushed_events.pop(0)
+                if kind == "raw":
+                    obj = _unwrap_ptr(ev_ptr)
+                    if isinstance(obj, (ctypes.Structure, ctypes.Union)):
+                        n = min(ctypes.sizeof(obj), len(payload))
+                        ctypes.memmove(ctypes.addressof(obj), payload[:n], n)
+                    return 1
+                _fill_event(ev_ptr, payload)
+                return 1
+            return _poll_event(ev_ptr)
+
+        def _open_audio_device(*args: Any) -> int:
+            if not self.audio_warned:
+                self.audio_warned = True
+                b.logInfo("SDL_OpenAudioDevice: audio stream accepted (muted on current Android bridge)")
+            return 1
+
+        def _get_version(ver_p: Any) -> None:
+            obj = _unwrap_ptr(ver_p)
+            if obj is not None:
+                for attr, val in (("major", 2), ("minor", 28), ("patch", 5)):
+                    if hasattr(obj, attr):
+                        setattr(obj, attr, val)
+
         def _get_window_size(win: Any, w_p: Any, h_p: Any) -> None:
             _write_out_int(w_p, self.logical_w)
             _write_out_int(h_p, self.logical_h)
@@ -641,30 +948,60 @@ class _SdlBridgeState:
             "SDL_RenderSetClipRect": lambda ren, r_p: (
                 (lambda r: (b.setClipRect(r is not None, r[0] if r else 0, r[1] if r else 0, r[2] if r else 0, r[3] if r else 0), 0)[1])(_read_rect(r_p))
             ),
+            "SDL_RenderGetClipRect": lambda ren, r_p: None,
+            "SDL_RenderIsClipEnabled": lambda ren: 0,
             "SDL_RenderSetViewport": lambda ren, r_p: 0,
+            "SDL_RenderGetViewport": lambda ren, r_p: None,
+            "SDL_RenderSetIntegerScale": lambda ren, en: 0,
+            "SDL_RenderGetScale": lambda ren, sx, sy: None,
+            "SDL_RenderSetVSync": lambda ren, vsync: 0,
             "SDL_SetRenderDrawBlendMode": lambda ren, mode: (b.setDrawBlendMode(_read_int(mode)), 0)[1],
             "SDL_SetRenderDrawColor": _set_draw_color,
             "SDL_GetRenderDrawColor": lambda ren, r, g, bl, a: (_write_out_int(r, self.draw_r), _write_out_int(g, self.draw_g), _write_out_int(bl, self.draw_b), _write_out_int(a, self.draw_a), 0)[4],
             "SDL_RenderClear": lambda ren: (b.clear(self.draw_r, self.draw_g, self.draw_b, self.draw_a), 0)[1],
             "SDL_RenderFillRect": _render_fill_rect,
             "SDL_RenderFillRects": _render_fill_rects,
+            "SDL_RenderFillRectF": _render_fill_rect,
             "SDL_RenderDrawRect": _render_draw_rect,
+            "SDL_RenderDrawRects": _render_draw_rects,
+            "SDL_RenderDrawRectF": _render_draw_rect,
             "SDL_RenderDrawLine": _render_draw_line,
+            "SDL_RenderDrawLineF": _render_draw_line,
+            "SDL_RenderDrawLines": _render_draw_lines,
             "SDL_RenderDrawPoint": _render_draw_point,
+            "SDL_RenderDrawPoints": _render_draw_points,
+            "SDL_RenderReadPixels": _render_read_pixels,
             "SDL_RenderPresent": lambda ren: (self.check_stop(), b.present())[1],
-            "SDL_SetRenderTarget": lambda ren, tex: (b.setRenderTarget(_extract_handle(tex)), 0)[1],
+            "SDL_SetRenderTarget": lambda ren, tex: (setattr(self, "render_target", _extract_handle(tex)), b.setRenderTarget(_extract_handle(tex)), 0)[2],
+            "SDL_GetRenderTarget": lambda ren: self.render_target,
+            "SDL_GetNumRenderDrivers": lambda: 1,
+            "SDL_GetRendererInfo": lambda ren, info_p: 0,
+            "SDL_GetRenderDriverInfo": lambda idx, info_p: 0,
             "SDL_CreateTexture": _create_texture,
             "SDL_CreateTextureFromSurface": _create_tex_from_surf,
             "SDL_DestroyTexture": lambda tex: b.destroyTexture(_extract_handle(tex)),
             "SDL_QueryTexture": _query_texture,
             "SDL_UpdateTexture": _update_texture,
+            "SDL_LockTexture": _lock_texture,
+            "SDL_UnlockTexture": _unlock_texture,
             "SDL_SetTextureBlendMode": lambda tex, mode: (b.setTextureBlendMode(_extract_handle(tex), _read_int(mode)), 0)[1],
             "SDL_SetTextureAlphaMod": lambda tex, alpha: (b.setTextureAlphaMod(_extract_handle(tex), _read_int(alpha)), 0)[1],
             "SDL_SetTextureColorMod": lambda tex, r, g, bl: (b.setTextureColorMod(_extract_handle(tex), _read_int(r), _read_int(g), _read_int(bl)), 0)[1],
             "SDL_RenderCopy": _render_copy,
+            "SDL_RenderCopyF": _render_copy,
             "SDL_RenderCopyEx": _render_copy_ex,
+            "SDL_RenderCopyExF": _render_copy_ex,
             "SDL_CreateRGBSurface": _create_rgb_surface,
+            "SDL_CreateRGBSurfaceFrom": _create_rgb_surface_from,
             "SDL_CreateRGBSurfaceWithFormat": lambda flags, w, h, depth, fmt: _create_rgb_surface(flags, w, h, depth, 0, 0, 0, 0),
+            "SDL_CreateRGBSurfaceWithFormatFrom": _create_rgb_surface_with_format_from,
+            "SDL_ConvertSurface": lambda surf, fmt, flags=0: int(b.copySurface(_extract_handle(surf))),
+            "SDL_ConvertSurfaceFormat": lambda surf, fmt, flags=0: int(b.copySurface(_extract_handle(surf))),
+            "SDL_LockSurface": lambda surf: 0,
+            "SDL_UnlockSurface": lambda surf: None,
+            "SDL_SetColorKey": _set_color_key,
+            "SDL_SetSurfaceRLE": lambda surf, flag: 0,
+            "SDL_SetSurfaceColorMod": lambda surf, r, g, bl: 0,
             "SDL_FreeSurface": lambda surf: (b.freeSurface(_extract_handle(surf)), self.surface_sizes.pop(_extract_handle(surf), None), None)[2],
             "SDL_FillRect": _fill_surface_rect,
             "SDL_BlitSurface": _blit_surface,
@@ -675,35 +1012,86 @@ class _SdlBridgeState:
             "SDL_SetSurfaceAlphaMod": lambda surf, alpha: (b.setSurfaceAlpha(_extract_handle(surf), _read_int(alpha)), 0)[1],
             "SDL_MapRGB": lambda fmt, r, g, bl: (0xFF << 24) | ((_read_int(r) & 0xFF) << 16) | ((_read_int(g) & 0xFF) << 8) | (_read_int(bl) & 0xFF),
             "SDL_MapRGBA": lambda fmt, r, g, bl, a: ((_read_int(a) & 0xFF) << 24) | ((_read_int(r) & 0xFF) << 16) | ((_read_int(g) & 0xFF) << 8) | (_read_int(bl) & 0xFF),
-            "SDL_PollEvent": _poll_event,
+            "SDL_GetRGB": _get_rgb,
+            "SDL_GetRGBA": _get_rgba,
+            "SDL_AllocFormat": lambda fmt: _read_int(fmt, SDL_PIXELFORMAT_ARGB8888),
+            "SDL_FreeFormat": lambda fmt: None,
+            "SDL_RWFromFile": _rw_from_file,
+            "SDL_RWFromConstMem": _rw_from_mem,
+            "SDL_RWFromMem": _rw_from_mem,
+            "SDL_RWclose": _rw_close,
+            "SDL_RWsize": _rw_size,
+            "SDL_RWread": _rw_read,
+            "SDL_RWseek": _rw_seek,
+            "SDL_RWtell": lambda rw: self.rwops.get(_extract_handle(rw), {}).get("pos", -1),
+            "SDL_LoadBMP_RW": _load_bmp_rw,
+            "SDL_LoadBMP": lambda path: _load_bmp_rw(_rw_from_file(path, b"rb"), 1),
+            "SDL_SaveBMP_RW": _save_bmp_rw,
+            "SDL_SaveBMP": lambda surf, path: _save_bmp_rw(surf, _rw_from_file(path, b"wb"), 1),
+            "SDL_PollEvent": _poll_event_with_pushed,
             "SDL_WaitEvent": lambda ev_p=None: _wait_event_timeout(ev_p, 1000),
             "SDL_WaitEventTimeout": _wait_event_timeout,
+            "SDL_PushEvent": _push_event,
+            "SDL_PeepEvents": lambda evs, num, action, mint, maxt: 0,
+            "SDL_HasEvent": lambda ev_t: 0,
+            "SDL_EventState": lambda ev_t, state: 1,
+            "SDL_RegisterEvents": lambda num: (self.next_user_event, setattr(self, "next_user_event", self.next_user_event + max(0, _read_int(num, 1))))[0],
             "SDL_PumpEvents": lambda: self.check_stop(),
             "SDL_FlushEvent": lambda ev_type: b.clearEvents(),
             "SDL_GetKeyboardState": _get_keyboard_state,
+            "SDL_GetModState": lambda: 0,
+            "SDL_GetMouseState": lambda x_p=None, y_p=None: (_write_out_int(x_p, 0), _write_out_int(y_p, 0), 0)[2],
+            "SDL_GetRelativeMouseState": lambda x_p=None, y_p=None: (_write_out_int(x_p, 0), _write_out_int(y_p, 0), 0)[2],
             "SDL_GetKeyName": lambda sym: chr(sym).encode("utf-8") if 32 <= _read_int(sym) < 127 else b"KEY",
+            "SDL_GetScancodeFromKey": lambda sym: 0,
+            "SDL_GetKeyFromScancode": lambda sc: 0,
             "SDL_NumJoysticks": lambda: 1,
             "SDL_JoystickOpen": lambda idx=0: self.joystick_handle,
             "SDL_JoystickClose": lambda j: None,
+            "SDL_JoystickGetAttached": lambda j: 1,
             "SDL_JoystickName": lambda j: b"Anbernic RG35XXSP Controller",
             "SDL_JoystickNameForIndex": lambda idx=0: b"Anbernic RG35XXSP Controller",
             "SDL_JoystickNumAxes": lambda j: 2,
             "SDL_JoystickNumButtons": lambda j: 12,
             "SDL_JoystickNumHats": lambda j: 1,
+            "SDL_JoystickNumBalls": lambda j: 0,
             "SDL_JoystickGetHat": lambda j, hat=0: int(b.getHeldHatValue()),
             "SDL_JoystickGetButton": lambda j, btn=0: 1 if b.isJoyButtonPressed(_read_int(btn)) else 0,
             "SDL_JoystickGetAxis": lambda j, axis=0: (int(b.getHeldHatX()) * 32767 if _read_int(axis) == 0 else -int(b.getHeldHatY()) * 32767),
             "SDL_JoystickUpdate": lambda: None,
+            "SDL_JoystickEventState": lambda state=-1: 1,
             "SDL_JoystickInstanceID": lambda j: 0,
+            "SDL_JoystickGetDeviceInstanceID": lambda idx: 0,
+            "SDL_JoystickFromInstanceID": lambda iid: self.joystick_handle,
+            "SDL_JoystickRumble": lambda *a: 0,
             "SDL_IsGameController": lambda idx=0: 1,
             "SDL_GameControllerOpen": lambda idx=0: self.controller_handle,
             "SDL_GameControllerClose": lambda c: None,
+            "SDL_GameControllerGetAttached": lambda c: 1,
+            "SDL_GameControllerGetJoystick": lambda c: self.joystick_handle,
+            "SDL_GameControllerFromInstanceID": lambda iid: self.controller_handle,
             "SDL_GameControllerName": lambda c: b"Anbernic RG35XXSP Controller",
             "SDL_GameControllerNameForIndex": lambda idx=0: b"Anbernic RG35XXSP Controller",
+            "SDL_GameControllerMapping": lambda c: b"",
             "SDL_GameControllerGetButton": lambda c, btn=0: 1 if b.isControllerButtonPressed(_read_int(btn)) else 0,
             "SDL_GameControllerGetAxis": lambda c, axis=0: (int(b.getHeldHatX()) * 32767 if _read_int(axis) == 0 else -int(b.getHeldHatY()) * 32767),
             "SDL_GameControllerUpdate": lambda: None,
+            "SDL_GameControllerEventState": lambda state=-1: 1,
             "SDL_GameControllerAddMappingsFromFile": lambda path: 0,
+            "SDL_GameControllerRumble": lambda *a: 0,
+            "SDL_GetWindowFlags": lambda win: 0,
+            "SDL_GetWindowID": lambda win: 1,
+            "SDL_GetWindowPixelFormat": lambda win: SDL_PIXELFORMAT_ARGB8888,
+            "SDL_GetWindowTitle": lambda win: b"SP App Lab",
+            "SDL_SetWindowSize": lambda win, w, h: _set_logical_size(None, w, h),
+            "SDL_SetWindowPosition": lambda win, x, y: None,
+            "SDL_SetWindowMinimumSize": lambda win, w, h: None,
+            "SDL_SetWindowMaximumSize": lambda win, w, h: None,
+            "SDL_SetWindowResizable": lambda win, r: None,
+            "SDL_SetWindowBordered": lambda win, bd: None,
+            "SDL_RaiseWindow": lambda win: None,
+            "SDL_MinimizeWindow": lambda win: None,
+            "SDL_RestoreWindow": lambda win: None,
             "SDL_GetTicks": lambda: int(b.getTicksMs()) & 0xFFFFFFFF,
             "SDL_GetTicks64": lambda: int(b.getTicksMs()),
             "SDL_Delay": _sdl_delay,
@@ -711,8 +1099,27 @@ class _SdlBridgeState:
             "SDL_GetPerformanceFrequency": lambda: int(b.getPerformanceFrequency()),
             "SDL_GetBasePath": lambda: (os.getcwd() + "/").encode("utf-8"),
             "SDL_GetPrefPath": lambda org, app: (os.getcwd() + "/").encode("utf-8"),
+            "SDL_GetVersion": _get_version,
+            "SDL_SetError": lambda fmt, *a: (setattr(self, "last_error", _read_c_string(fmt).encode("utf-8")), -1)[1],
+            "SDL_GetPlatform": lambda: b"Linux",
+            "SDL_GetCPUCount": lambda: 4,
+            "SDL_GetSystemRAM": lambda: 2048,
+            "SDL_GetPowerInfo": lambda secs=None, pct=None: (_write_out_int(secs, -1), _write_out_int(pct, 85), 1)[2],
+            "SDL_GetClipboardText": lambda: self.clipboard,
+            "SDL_SetClipboardText": lambda txt: (setattr(self, "clipboard", _read_c_string(txt).encode("utf-8")), 0)[1],
+            "SDL_HasClipboardText": lambda: 1 if self.clipboard else 0,
+            "SDL_free": lambda ptr: None,
             "SDL_StartTextInput": lambda: None,
             "SDL_StopTextInput": lambda: None,
+            "SDL_OpenAudioDevice": _open_audio_device,
+            "SDL_CloseAudioDevice": lambda dev: None,
+            "SDL_PauseAudioDevice": lambda dev, pause: None,
+            "SDL_QueueAudio": lambda dev, data, length: 0,
+            "SDL_ClearQueuedAudio": lambda dev: None,
+            "SDL_GetQueuedAudioSize": lambda dev: 0,
+            "SDL_GetNumAudioDevices": lambda iscap=0: 1 if _read_int(iscap) == 0 else 0,
+            "SDL_GetAudioDeviceName": lambda idx, iscap=0: b"SP App Lab Audio",
+            "SDL_GetCurrentAudioDriver": lambda: b"dummy",
         }
 
     def build_ttf_handlers(self) -> Dict[str, Callable[..., Any]]:

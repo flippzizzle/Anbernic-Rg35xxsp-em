@@ -202,7 +202,23 @@ class SpEngineUnitTest {
     assertEquals(34, px[1])
     assertEquals(56, px[2])
     assertEquals(255, px[3])
+
+    // Test BMP export writes valid 54-byte header + 4x4x4 pixel payload
+    val tmpBmp = kotlin.io.path.createTempFile("sp_test_", ".bmp").toFile()
+    try {
+      assertTrue(backend.saveSurfaceBmp(pxSurf, tmpBmp.absolutePath))
+      val bmpBytes = tmpBmp.readBytes()
+      assertEquals(54 + 4 * 4 * 4, bmpBytes.size)
+      assertEquals('B'.code.toByte(), bmpBytes[0])
+      assertEquals('M'.code.toByte(), bmpBytes[1])
+    } finally {
+      tmpBmp.delete()
+    }
     backend.freeSurface(pxSurf)
+
+    // Test SDL_RenderReadPixels returns expected byte buffer length
+    val readBuf = backend.readPixels(true, 0, 0, 4, 4, SpDisplayBackend.SDL_PIXELFORMAT_ARGB8888, 16)
+    assertEquals(64, readBuf.size)
 
     val q = backend.queryTexture(texId)
     assertEquals(SpDisplayBackend.SDL_PIXELFORMAT_ARGB8888, q[0])
