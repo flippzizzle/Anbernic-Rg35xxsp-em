@@ -55,8 +55,14 @@ class SpDisplayBackend(
     const val SDL_JOYHATMOTION = 0x602
     const val SDL_JOYBUTTONDOWN = 0x603
     const val SDL_JOYBUTTONUP = 0x604
+    const val SDL_JOYDEVICEADDED = 0x605
+    const val SDL_CONTROLLERAXISMOTION = 0x650
     const val SDL_CONTROLLERBUTTONDOWN = 0x651
     const val SDL_CONTROLLERBUTTONUP = 0x652
+    const val SDL_CONTROLLERDEVICEADDED = 0x653
+
+    // Verified Anbernic RG35XXSP Stock OS SDL joystick name
+    const val JOYSTICK_NAME = "ANBERNIC-keys"
 
     // SDL_Hat bitmasks
     const val SDL_HAT_CENTERED = 0
@@ -96,6 +102,28 @@ class SpDisplayBackend(
     const val SDLK_LCTRL = 0x400000E0
     const val SDLK_BACKSPACE = 8
     const val SDLK_TAB = 9
+
+    // SDL2 Scancode constants
+    const val SDL_SCANCODE_A = 4
+    const val SDL_SCANCODE_D = 7
+    const val SDL_SCANCODE_E = 8
+    const val SDL_SCANCODE_Q = 20
+    const val SDL_SCANCODE_S = 22
+    const val SDL_SCANCODE_W = 26
+    const val SDL_SCANCODE_X = 27
+    const val SDL_SCANCODE_Z = 29
+    const val SDL_SCANCODE_RETURN = 40
+    const val SDL_SCANCODE_ESCAPE = 41
+    const val SDL_SCANCODE_BACKSPACE = 42
+    const val SDL_SCANCODE_TAB = 43
+    const val SDL_SCANCODE_SPACE = 44
+    const val SDL_SCANCODE_RIGHT = 79
+    const val SDL_SCANCODE_LEFT = 80
+    const val SDL_SCANCODE_DOWN = 81
+    const val SDL_SCANCODE_UP = 82
+    const val SDL_SCANCODE_LCTRL = 224
+    const val SDL_SCANCODE_LSHIFT = 225
+    const val SDL_SCANCODE_RSHIFT = 229
 
     // SDL GameControllerButton indices (standard SDL2 enum)
     const val SDL_CONTROLLER_BUTTON_A = 0
@@ -203,15 +231,27 @@ class SpDisplayBackend(
 
   // --- Controller / Event Bridge ---
 
+  private val deviceAddedSent = AtomicBoolean(false)
+
+  fun enqueueDeviceAddedEvents() {
+    if (deviceAddedSent.compareAndSet(false, true)) {
+      eventQueue.add(intArrayOf(SDL_JOYDEVICEADDED, 0, 0, 0, 0, 0, 0, 0))
+      eventQueue.add(intArrayOf(SDL_CONTROLLERDEVICEADDED, 0, 0, 0, 0, 0, 0, 0))
+    }
+  }
+
   fun onButtonEvent(button: SpButton, isDown: Boolean) {
     if (isDown) pressedButtons.add(button) else pressedButtons.remove(button)
 
     val evType = if (isDown) SDL_KEYDOWN else SDL_KEYUP
     val keySym = buttonToSdlKey(button)
+    val scanCode = buttonToSdlScancode(button)
     val ctrlBtn = buttonToSdlControllerButton(button)
     val joyBtn = buttonToJoyButtonIndex(button)
 
-    eventQueue.add(intArrayOf(evType, keySym, 0, getHeldHatValue(), joyBtn, ctrlBtn, if (isDown) 1 else 0, 0))
+    if (keySym != 0) {
+      eventQueue.add(intArrayOf(evType, keySym, scanCode, getHeldHatValue(), joyBtn, ctrlBtn, if (isDown) 1 else 0, 0))
+    }
 
     if (button == SpButton.UP || button == SpButton.DOWN || button == SpButton.LEFT || button == SpButton.RIGHT) {
       eventQueue.add(intArrayOf(SDL_JOYHATMOTION, 0, 0, getHeldHatValue(), 0, -1, 0, 0))
@@ -235,7 +275,7 @@ class SpDisplayBackend(
         intArrayOf(
           if (isDown) SDL_CONTROLLERBUTTONDOWN else SDL_CONTROLLERBUTTONUP,
           keySym,
-          0,
+          scanCode,
           getHeldHatValue(),
           joyBtn,
           ctrlBtn,
@@ -277,6 +317,23 @@ class SpDisplayBackend(
   fun isKeySymPressed(sym: Int): Boolean =
     pressedButtons.any { buttonToSdlKey(it) == sym }
 
+  fun buttonToJoyButtonIndex(b: SpButton): Int =
+    // Verified ANBERNIC RG35XX SP Stock OS raw SDL joystick ("ANBERNIC-keys") indices
+    when (b) {
+      SpButton.A -> 0
+      SpButton.B -> 1
+      SpButton.Y -> 2
+      SpButton.X -> 3
+      SpButton.L1 -> 4
+      SpButton.R1 -> 5
+      SpButton.SELECT -> 6
+      SpButton.START -> 7
+      SpButton.MENU -> 8
+      SpButton.L2 -> 9
+      SpButton.R2 -> 10
+      else -> -1
+    }
+
   private fun buttonToSdlKey(b: SpButton): Int =
     when (b) {
       SpButton.UP -> SDLK_UP
@@ -297,20 +354,24 @@ class SpDisplayBackend(
       SpButton.VOL_UP, SpButton.VOL_DOWN -> 0
     }
 
-  private fun buttonToJoyButtonIndex(b: SpButton): Int =
+  private fun buttonToSdlScancode(b: SpButton): Int =
     when (b) {
-      SpButton.A -> 0
-      SpButton.B -> 1
-      SpButton.X -> 2
-      SpButton.Y -> 3
-      SpButton.L1 -> 4
-      SpButton.R1 -> 5
-      SpButton.SELECT -> 6
-      SpButton.START -> 7
-      SpButton.MENU -> 8
-      SpButton.L2 -> 9
-      SpButton.R2 -> 10
-      else -> -1
+      SpButton.UP -> SDL_SCANCODE_UP
+      SpButton.DOWN -> SDL_SCANCODE_DOWN
+      SpButton.LEFT -> SDL_SCANCODE_LEFT
+      SpButton.RIGHT -> SDL_SCANCODE_RIGHT
+      SpButton.A -> SDL_SCANCODE_Z
+      SpButton.B -> SDL_SCANCODE_X
+      SpButton.X -> SDL_SCANCODE_A
+      SpButton.Y -> SDL_SCANCODE_S
+      SpButton.L1 -> SDL_SCANCODE_Q
+      SpButton.R1 -> SDL_SCANCODE_E
+      SpButton.L2 -> SDL_SCANCODE_TAB
+      SpButton.R2 -> SDL_SCANCODE_BACKSPACE
+      SpButton.START -> SDL_SCANCODE_RETURN
+      SpButton.SELECT -> SDL_SCANCODE_RSHIFT
+      SpButton.MENU -> SDL_SCANCODE_ESCAPE
+      SpButton.VOL_UP, SpButton.VOL_DOWN -> 0
     }
 
   private fun buttonToSdlControllerButton(b: SpButton): Int =

@@ -525,7 +525,7 @@ def build_pygame_module(backend: Any) -> types.ModuleType:
             if et == SDL_QUIT:
                 ev = Event(QUIT)
             elif et in (SDL_KEYDOWN, SDL_KEYUP):
-                ev = Event(et, key=int(arr[1]), mod=int(arr[7]))
+                ev = Event(et, key=int(arr[1]), scancode=int(arr[2]), mod=int(arr[7]))
             elif et == SDL_JOYHATMOTION:
                 hx = int(backend.getHeldHatX())
                 hy = int(backend.getHeldHatY())
@@ -638,10 +638,10 @@ def build_pygame_module(backend: Any) -> types.ModuleType:
             pass
 
         def get_name(self) -> str:
-            return "Anbernic RG35XXSP Controller"
+            return "ANBERNIC-keys"
 
         def get_numbuttons(self) -> int:
-            return 12
+            return 11
 
         def get_numhats(self) -> int:
             return 1
@@ -656,7 +656,12 @@ def build_pygame_module(backend: Any) -> types.ModuleType:
             return (int(backend.getHeldHatX()), int(backend.getHeldHatY()))
 
         def get_axis(self, idx: int = 0) -> float:
-            return float(backend.getHeldHatX()) if int(idx) == 0 else float(-backend.getHeldHatY())
+            ax = int(idx)
+            if ax == 0:
+                return float(backend.getHeldHatX())
+            if ax == 1:
+                return float(-backend.getHeldHatY())
+            return 0.0
 
     pg_joystick.init = lambda: None  # type: ignore[attr-defined]
     pg_joystick.get_count = lambda: 1  # type: ignore[attr-defined]

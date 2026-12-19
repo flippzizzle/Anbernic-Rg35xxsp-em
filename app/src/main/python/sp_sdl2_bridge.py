@@ -31,9 +31,21 @@ SDL_JOYAXISMOTION = 0x600
 SDL_JOYHATMOTION = 0x602
 SDL_JOYBUTTONDOWN = 0x603
 SDL_JOYBUTTONUP = 0x604
+SDL_JOYDEVICEADDED = 0x605
 SDL_CONTROLLERAXISMOTION = 0x650
 SDL_CONTROLLERBUTTONDOWN = 0x651
 SDL_CONTROLLERBUTTONUP = 0x652
+SDL_CONTROLLERDEVICEADDED = 0x653
+
+# Verified ANBERNIC RG35XX SP Stock OS joystick identity & mapping
+ANBERNIC_JOYSTICK_NAME = b"ANBERNIC-keys"
+ANBERNIC_JOYSTICK_NUM_BUTTONS = 11
+ANBERNIC_GAMECONTROLLER_MAPPING = (
+    b"00000000000000000000000000000000,ANBERNIC-keys,platform:Linux,"
+    b"a:b0,b:b1,y:b2,x:b3,leftshoulder:b4,rightshoulder:b5,"
+    b"back:b6,start:b7,guide:b8,lefttrigger:b9,righttrigger:b10,"
+    b"dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,"
+)
 
 # Pixel format constants
 SDL_PIXELFORMAT_RGB565 = 0x15151002
@@ -71,6 +83,29 @@ SDLK_DOWN = 0x40000051
 SDLK_UP = 0x40000052
 SDLK_LSHIFT = 0x400000E1
 SDLK_RSHIFT = 0x400000E5
+
+_KEYSYM_TO_SCANCODE = {
+    SDLK_UP: 82,
+    SDLK_DOWN: 81,
+    SDLK_LEFT: 80,
+    SDLK_RIGHT: 79,
+    SDLK_z: 29,
+    SDLK_x: 27,
+    SDLK_a: 4,
+    SDLK_s: 22,
+    SDLK_q: 20,
+    SDLK_e: 8,
+    SDLK_w: 26,
+    SDLK_d: 7,
+    SDLK_TAB: 43,
+    SDLK_BACKSPACE: 42,
+    SDLK_SPACE: 44,
+    SDLK_RETURN: 40,
+    SDLK_ESCAPE: 41,
+    SDLK_LSHIFT: 225,
+    SDLK_RSHIFT: 229,
+}
+_SCANCODE_TO_KEYSYM = {sc: sym for sym, sc in _KEYSYM_TO_SCANCODE.items()}
 
 _ORIG_FIND_LIBRARY = ctypes.util.find_library
 _ORIG_CDLL = ctypes.CDLL
@@ -361,6 +396,13 @@ class _SdlBridgeState:
         self.clipboard: bytes = b""
         self.render_target: int = 0
         self.audio_warned: bool = False
+        self.init_logged: bool = False
+        self.joy_open_logged: bool = False
+        self.gc_open_logged: bool = False
+        self.is_gc_logged: bool = False
+        self.polled_input_logs: int = 0
+        self.getter_input_logged: bool = False
+        self.keystate_ptr = ctypes.cast(self.keystate_buf, ctypes.POINTER(ctypes.c_uint8))
 
     def check_stop(self) -> None:
         if self.backend.isStopRequested():
@@ -383,13 +425,21 @@ class _SdlBridgeState:
             buf = bytearray(56)
             struct.pack_into("<II", buf, 0, ev_type & 0xFFFFFFFF, ts)
             if ev_type in (SDL_KEYDOWN, SDL_KEYUP):
+                if scan == 0 and key_sym in _KEYSYM_TO_SCANCODE:
+                    scan = _KEYSYM_TO_SCANCODE[key_sym]
                 struct.pack_into("<IBBxxiiH", buf, 8, 1, is_down & 0xFF, 0, scan, key_sym, key_mod & 0xFFFF)
             elif ev_type == SDL_JOYHATMOTION:
                 struct.pack_into("<iBB", buf, 8, 0, 0, hat_val & 0xFF)
+            elif ev_type in (SDL_JOYAXISMOTION, SDL_CONTROLLERAXISMOTION):
+                axis_idx = joy_btn if joy_btn >= 0 else 0
+                axis_val = max(-32768, min(32767, int(key_sym)))
+                struct.pack_into("<iBxxxh", buf, 8, 0, axis_idx & 0xFF, axis_val)
             elif ev_type in (SDL_JOYBUTTONDOWN, SDL_JOYBUTTONUP):
                 struct.pack_into("<iBB", buf, 8, 0, joy_btn & 0xFF, is_down & 0xFF)
             elif ev_type in (SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLERBUTTONUP):
                 struct.pack_into("<iBB", buf, 8, 0, ctrl_btn & 0xFF, is_down & 0xFF)
+            elif ev_type in (SDL_JOYDEVICEADDED, SDL_CONTROLLERDEVICEADDED):
+                struct.pack_into("<i", buf, 8, 0)
 
             if _is_null_ptr(ev_ptr):
                 return
@@ -400,6 +450,9 @@ class _SdlBridgeState:
             elif isinstance(obj, ctypes.Array):
                 n = min(ctypes.sizeof(obj), len(buf))
                 ctypes.memmove(ctypes.addressof(obj), bytes(buf[:n]), n)
+            elif isinstance(ev_ptr, ctypes._Pointer) and isinstance(obj, (ctypes.c_uint8, ctypes.c_byte, ctypes.c_char)):
+                # Caller passed POINTER(c_ubyte/c_char) pointing to a 56-byte SDL_Event buffer
+                ctypes.memmove(ctypes.addressof(obj), bytes(buf), len(buf))
             elif isinstance(ev_ptr, int) and ev_ptr != 0:
                 ctypes.memmove(ev_ptr, bytes(buf), len(buf))
             elif isinstance(ev_ptr, ctypes.c_void_p) and ev_ptr.value:
@@ -412,11 +465,28 @@ class _SdlBridgeState:
                 except Exception:
                     pass
 
+        def _log_polled_event(arr: Any) -> None:
+            if self.polled_input_logs >= 6:
+                return
+            et = int(arr[0])
+            if et in (SDL_KEYDOWN, SDL_JOYBUTTONDOWN, SDL_CONTROLLERBUTTONDOWN, SDL_JOYHATMOTION, SDL_JOYDEVICEADDED, SDL_CONTROLLERDEVICEADDED):
+                self.polled_input_logs += 1
+                names = {
+                    SDL_KEYDOWN: f"KEYDOWN sym={int(arr[1])} scan={int(arr[2])}",
+                    SDL_JOYBUTTONDOWN: f"JOYBUTTONDOWN btn={int(arr[4])}",
+                    SDL_CONTROLLERBUTTONDOWN: f"CONTROLLERBUTTONDOWN btn={int(arr[5])}",
+                    SDL_JOYHATMOTION: f"JOYHATMOTION hat=0 val={int(arr[3])}",
+                    SDL_JOYDEVICEADDED: "JOYDEVICEADDED which=0",
+                    SDL_CONTROLLERDEVICEADDED: "CONTROLLERDEVICEADDED which=0",
+                }
+                b.logInfo(f"SDL_PollEvent -> {names.get(et, hex(et))}")
+
         def _poll_event(ev_ptr: Any = None) -> int:
             self.check_stop()
             arr = b.pollEvent()
             if arr is None:
                 return 0
+            _log_polled_event(arr)
             _fill_event(ev_ptr, arr)
             return 1
 
@@ -426,6 +496,7 @@ class _SdlBridgeState:
             while True:
                 arr = b.pollEvent()
                 if arr is not None:
+                    _log_polled_event(arr)
                     _fill_event(ev_ptr, arr)
                     return 1
                 self.check_stop()
@@ -904,12 +975,79 @@ class _SdlBridgeState:
 
         def _get_keyboard_state(numkeys_p: Any = None) -> Any:
             _write_out_int(numkeys_p, 512)
-            # Populate common scancodes from held controller buttons
-            for sc, sym in ((82, SDLK_UP), (81, SDLK_DOWN), (80, SDLK_LEFT), (79, SDLK_RIGHT),
-                            (29, SDLK_z), (27, SDLK_x), (4, SDLK_a), (22, SDLK_s),
-                            (40, SDLK_RETURN), (41, SDLK_ESCAPE), (229, SDLK_RSHIFT)):
-                self.keystate_buf[sc] = 1 if b.isKeySymPressed(sym) else 0
-            return ctypes.addressof(self.keystate_buf)
+            for sc, sym in _SCANCODE_TO_KEYSYM.items():
+                if 0 <= sc < 512:
+                    self.keystate_buf[sc] = 1 if b.isKeySymPressed(sym) else 0
+            return self.keystate_ptr
+
+        def _sdl_init(flags: Any = 0) -> int:
+            fi = _read_int(flags, 0)
+            if not self.init_logged:
+                self.init_logged = True
+                b.logInfo(f"SDL_Init(flags=0x{fi:x})")
+            b.enqueueDeviceAddedEvents()
+            return 0
+
+        def _joystick_open(idx: Any = 0) -> int:
+            if not self.joy_open_logged:
+                self.joy_open_logged = True
+                b.logInfo(f"SDL_JoystickOpen({_read_int(idx, 0)}) -> ANBERNIC-keys ({ANBERNIC_JOYSTICK_NUM_BUTTONS} buttons, 1 hat, 2 axes)")
+            return self.joystick_handle
+
+        def _gc_open(idx: Any = 0) -> int:
+            if not self.gc_open_logged:
+                self.gc_open_logged = True
+                b.logInfo(f"SDL_GameControllerOpen({_read_int(idx, 0)}) -> ANBERNIC-keys")
+            return self.controller_handle
+
+        def _is_gc(idx: Any = 0) -> int:
+            if not self.is_gc_logged:
+                self.is_gc_logged = True
+                b.logInfo(f"SDL_IsGameController({_read_int(idx, 0)}) -> 1 (ANBERNIC-keys)")
+            return 1
+
+        def _joy_get_button(j: Any, btn: Any = 0) -> int:
+            idx = _read_int(btn)
+            pressed = 1 if b.isJoyButtonPressed(idx) else 0
+            if pressed and not self.getter_input_logged:
+                self.getter_input_logged = True
+                b.logInfo(f"SDL_JoystickGetButton -> btn={idx} pressed")
+            return pressed
+
+        def _joy_get_hat(j: Any, hat: Any = 0) -> int:
+            val = int(b.getHeldHatValue())
+            if val and not self.getter_input_logged:
+                self.getter_input_logged = True
+                b.logInfo(f"SDL_JoystickGetHat -> val={val}")
+            return val
+
+        def _joy_get_axis(j: Any, axis: Any = 0) -> int:
+            ax = _read_int(axis)
+            if ax == 0:
+                return int(b.getHeldHatX()) * 32767
+            if ax == 1:
+                return -int(b.getHeldHatY()) * 32767
+            return 0
+
+        def _gc_get_button(c: Any, btn: Any = 0) -> int:
+            idx = _read_int(btn)
+            pressed = 1 if b.isControllerButtonPressed(idx) else 0
+            if pressed and not self.getter_input_logged:
+                self.getter_input_logged = True
+                b.logInfo(f"SDL_GameControllerGetButton -> btn={idx} pressed")
+            return pressed
+
+        def _gc_get_axis(c: Any, axis: Any = 0) -> int:
+            ax = _read_int(axis)
+            if ax == 0:
+                return int(b.getHeldHatX()) * 32767
+            if ax == 1:
+                return -int(b.getHeldHatY()) * 32767
+            if ax == 4:  # SDL_CONTROLLER_AXIS_TRIGGERLEFT (L2 = raw b9)
+                return 32767 if b.isJoyButtonPressed(9) else 0
+            if ax == 5:  # SDL_CONTROLLER_AXIS_TRIGGERRIGHT (R2 = raw b10)
+                return 32767 if b.isJoyButtonPressed(10) else 0
+            return 0
 
         def _get_display_mode(display_idx: Any, mode_p: Any) -> int:
             obj = _unwrap_ptr(mode_p)
@@ -920,8 +1058,8 @@ class _SdlBridgeState:
             return 0
 
         return {
-            "SDL_Init": lambda flags=0: 0,
-            "SDL_InitSubSystem": lambda flags=0: 0,
+            "SDL_Init": _sdl_init,
+            "SDL_InitSubSystem": _sdl_init,
             "SDL_QuitSubSystem": lambda flags=0: None,
             "SDL_Quit": lambda: None,
             "SDL_WasInit": lambda flags=0: flags,
@@ -1043,38 +1181,38 @@ class _SdlBridgeState:
             "SDL_GetMouseState": lambda x_p=None, y_p=None: (_write_out_int(x_p, 0), _write_out_int(y_p, 0), 0)[2],
             "SDL_GetRelativeMouseState": lambda x_p=None, y_p=None: (_write_out_int(x_p, 0), _write_out_int(y_p, 0), 0)[2],
             "SDL_GetKeyName": lambda sym: chr(sym).encode("utf-8") if 32 <= _read_int(sym) < 127 else b"KEY",
-            "SDL_GetScancodeFromKey": lambda sym: 0,
-            "SDL_GetKeyFromScancode": lambda sc: 0,
+            "SDL_GetScancodeFromKey": lambda sym: _KEYSYM_TO_SCANCODE.get(_read_int(sym), 0),
+            "SDL_GetKeyFromScancode": lambda sc: _SCANCODE_TO_KEYSYM.get(_read_int(sc), 0),
             "SDL_NumJoysticks": lambda: 1,
-            "SDL_JoystickOpen": lambda idx=0: self.joystick_handle,
+            "SDL_JoystickOpen": _joystick_open,
             "SDL_JoystickClose": lambda j: None,
             "SDL_JoystickGetAttached": lambda j: 1,
-            "SDL_JoystickName": lambda j: b"Anbernic RG35XXSP Controller",
-            "SDL_JoystickNameForIndex": lambda idx=0: b"Anbernic RG35XXSP Controller",
+            "SDL_JoystickName": lambda j: ANBERNIC_JOYSTICK_NAME,
+            "SDL_JoystickNameForIndex": lambda idx=0: ANBERNIC_JOYSTICK_NAME,
             "SDL_JoystickNumAxes": lambda j: 2,
-            "SDL_JoystickNumButtons": lambda j: 12,
+            "SDL_JoystickNumButtons": lambda j: ANBERNIC_JOYSTICK_NUM_BUTTONS,
             "SDL_JoystickNumHats": lambda j: 1,
             "SDL_JoystickNumBalls": lambda j: 0,
-            "SDL_JoystickGetHat": lambda j, hat=0: int(b.getHeldHatValue()),
-            "SDL_JoystickGetButton": lambda j, btn=0: 1 if b.isJoyButtonPressed(_read_int(btn)) else 0,
-            "SDL_JoystickGetAxis": lambda j, axis=0: (int(b.getHeldHatX()) * 32767 if _read_int(axis) == 0 else -int(b.getHeldHatY()) * 32767),
+            "SDL_JoystickGetHat": _joy_get_hat,
+            "SDL_JoystickGetButton": _joy_get_button,
+            "SDL_JoystickGetAxis": _joy_get_axis,
             "SDL_JoystickUpdate": lambda: None,
             "SDL_JoystickEventState": lambda state=-1: 1,
             "SDL_JoystickInstanceID": lambda j: 0,
             "SDL_JoystickGetDeviceInstanceID": lambda idx: 0,
             "SDL_JoystickFromInstanceID": lambda iid: self.joystick_handle,
             "SDL_JoystickRumble": lambda *a: 0,
-            "SDL_IsGameController": lambda idx=0: 1,
-            "SDL_GameControllerOpen": lambda idx=0: self.controller_handle,
+            "SDL_IsGameController": _is_gc,
+            "SDL_GameControllerOpen": _gc_open,
             "SDL_GameControllerClose": lambda c: None,
             "SDL_GameControllerGetAttached": lambda c: 1,
             "SDL_GameControllerGetJoystick": lambda c: self.joystick_handle,
             "SDL_GameControllerFromInstanceID": lambda iid: self.controller_handle,
-            "SDL_GameControllerName": lambda c: b"Anbernic RG35XXSP Controller",
-            "SDL_GameControllerNameForIndex": lambda idx=0: b"Anbernic RG35XXSP Controller",
-            "SDL_GameControllerMapping": lambda c: b"",
-            "SDL_GameControllerGetButton": lambda c, btn=0: 1 if b.isControllerButtonPressed(_read_int(btn)) else 0,
-            "SDL_GameControllerGetAxis": lambda c, axis=0: (int(b.getHeldHatX()) * 32767 if _read_int(axis) == 0 else -int(b.getHeldHatY()) * 32767),
+            "SDL_GameControllerName": lambda c: ANBERNIC_JOYSTICK_NAME,
+            "SDL_GameControllerNameForIndex": lambda idx=0: ANBERNIC_JOYSTICK_NAME,
+            "SDL_GameControllerMapping": lambda c: ANBERNIC_GAMECONTROLLER_MAPPING,
+            "SDL_GameControllerGetButton": _gc_get_button,
+            "SDL_GameControllerGetAxis": _gc_get_axis,
             "SDL_GameControllerUpdate": lambda: None,
             "SDL_GameControllerEventState": lambda state=-1: 1,
             "SDL_GameControllerAddMappingsFromFile": lambda path: 0,
@@ -1283,8 +1421,10 @@ def install_sdl2_hooks(backend: Any) -> _SdlBridgeState:
     sdl2_mod.SDL_JOYHATMOTION = SDL_JOYHATMOTION  # type: ignore[attr-defined]
     sdl2_mod.SDL_JOYBUTTONDOWN = SDL_JOYBUTTONDOWN  # type: ignore[attr-defined]
     sdl2_mod.SDL_JOYBUTTONUP = SDL_JOYBUTTONUP  # type: ignore[attr-defined]
+    sdl2_mod.SDL_JOYDEVICEADDED = SDL_JOYDEVICEADDED  # type: ignore[attr-defined]
     sdl2_mod.SDL_CONTROLLERBUTTONDOWN = SDL_CONTROLLERBUTTONDOWN  # type: ignore[attr-defined]
     sdl2_mod.SDL_CONTROLLERBUTTONUP = SDL_CONTROLLERBUTTONUP  # type: ignore[attr-defined]
+    sdl2_mod.SDL_CONTROLLERDEVICEADDED = SDL_CONTROLLERDEVICEADDED  # type: ignore[attr-defined]
     sdl2_mod.SDL_HAT_UP = SDL_HAT_UP  # type: ignore[attr-defined]
     sdl2_mod.SDL_HAT_DOWN = SDL_HAT_DOWN  # type: ignore[attr-defined]
     sdl2_mod.SDL_HAT_LEFT = SDL_HAT_LEFT  # type: ignore[attr-defined]

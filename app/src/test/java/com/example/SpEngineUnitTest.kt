@@ -226,4 +226,60 @@ class SpEngineUnitTest {
     assertEquals(2, q[2])
     backend.destroyTexture(texId)
   }
+
+  @Test
+  fun anbernicKeysMappingMatchesVerifiedStockOsSpec() {
+    val backend = SpDisplayBackend(onLog = { _, _ -> }, onFramePresented = {})
+
+    // Exact verified raw SDL joystick ("ANBERNIC-keys") button indices
+    assertEquals("ANBERNIC-keys", SpDisplayBackend.JOYSTICK_NAME)
+    assertEquals(0, backend.buttonToJoyButtonIndex(SpButton.A))
+    assertEquals(1, backend.buttonToJoyButtonIndex(SpButton.B))
+    assertEquals(2, backend.buttonToJoyButtonIndex(SpButton.Y))
+    assertEquals(3, backend.buttonToJoyButtonIndex(SpButton.X))
+    assertEquals(4, backend.buttonToJoyButtonIndex(SpButton.L1))
+    assertEquals(5, backend.buttonToJoyButtonIndex(SpButton.R1))
+    assertEquals(6, backend.buttonToJoyButtonIndex(SpButton.SELECT))
+    assertEquals(7, backend.buttonToJoyButtonIndex(SpButton.START))
+    assertEquals(8, backend.buttonToJoyButtonIndex(SpButton.MENU))
+    assertEquals(9, backend.buttonToJoyButtonIndex(SpButton.L2))
+    assertEquals(10, backend.buttonToJoyButtonIndex(SpButton.R2))
+
+    // Device-added events fire once per session
+    backend.enqueueDeviceAddedEvents()
+    backend.enqueueDeviceAddedEvents()
+    val dev1 = backend.pollEvent()
+    val dev2 = backend.pollEvent()
+    assertNotNull(dev1)
+    assertNotNull(dev2)
+    assertNull(backend.pollEvent())
+    assertEquals(SpDisplayBackend.SDL_JOYDEVICEADDED, dev1!![0])
+    assertEquals(SpDisplayBackend.SDL_CONTROLLERDEVICEADDED, dev2!![0])
+
+    // Verify X (b3) & Y (b2) events carry exact joy index + real scancode
+    backend.onButtonEvent(SpButton.X, true)
+    assertTrue(backend.isJoyButtonPressed(3))
+    assertFalse(backend.isJoyButtonPressed(2))
+    val xKeyEv = backend.pollEvent()!!
+    val xJoyEv = backend.pollEvent()!!
+    val xCtrlEv = backend.pollEvent()!!
+    assertEquals(SpDisplayBackend.SDL_KEYDOWN, xKeyEv[0])
+    assertEquals(SpDisplayBackend.SDLK_a, xKeyEv[1])
+    assertEquals(SpDisplayBackend.SDL_SCANCODE_A, xKeyEv[2])
+    assertEquals(SpDisplayBackend.SDL_JOYBUTTONDOWN, xJoyEv[0])
+    assertEquals(3, xJoyEv[4])
+    assertEquals(SpDisplayBackend.SDL_CONTROLLERBUTTONDOWN, xCtrlEv[0])
+    assertEquals(SpDisplayBackend.SDL_CONTROLLER_BUTTON_X, xCtrlEv[5])
+    backend.onButtonEvent(SpButton.X, false)
+    backend.clearEvents()
+
+    backend.onButtonEvent(SpButton.Y, true)
+    assertTrue(backend.isJoyButtonPressed(2))
+    assertFalse(backend.isJoyButtonPressed(3))
+    val yKeyEv = backend.pollEvent()!!
+    val yJoyEv = backend.pollEvent()!!
+    assertEquals(SpDisplayBackend.SDL_SCANCODE_S, yKeyEv[2])
+    assertEquals(SpDisplayBackend.SDL_JOYBUTTONDOWN, yJoyEv[0])
+    assertEquals(2, yJoyEv[4])
+  }
 }
