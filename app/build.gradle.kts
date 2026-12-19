@@ -6,6 +6,7 @@ plugins {
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
+  id("com.chaquo.python")
 }
 
 android {
@@ -20,6 +21,10 @@ android {
     versionName = "4.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    ndk {
+      abiFilters += listOf("arm64-v8a", "x86_64")
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -79,6 +84,13 @@ secrets {
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
+
+chaquopy {
+  defaultConfig {
+    version = "3.11"
+    buildPython("/usr/bin/python3")
+  }
+}
 
 dependencies {
   implementation(platform(libs.androidx.compose.bom))

@@ -19,9 +19,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ClearAll
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -71,6 +77,7 @@ fun DevToolsSheet(
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   var selectedTab by remember { mutableIntStateOf(0) }
+  val context = LocalContext.current
 
   ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -85,12 +92,27 @@ fun DevToolsSheet(
       ) {
         Text("Hardware & Dev Inspector", style = MaterialTheme.typography.titleMedium)
         if (selectedTab == 0) {
-          IconButton(onClick = onClearLogs) {
-            Icon(
-              Icons.Filled.ClearAll,
-              contentDescription = "Clear console logs",
-              tint = WorkbenchTextSecondary,
-            )
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(
+              onClick = {
+                val dump = state.logs.joinToString("\n") { "${it.timestamp} [${it.level.tag}] ${it.message}" }
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("SP App Lab Console", dump))
+              }
+            ) {
+              Icon(
+                Icons.Filled.ContentCopy,
+                contentDescription = "Copy console logs",
+                tint = WorkbenchTextSecondary,
+              )
+            }
+            IconButton(onClick = onClearLogs) {
+              Icon(
+                Icons.Filled.ClearAll,
+                contentDescription = "Clear console logs",
+                tint = WorkbenchTextSecondary,
+              )
+            }
           }
         }
       }
@@ -111,48 +133,70 @@ fun DevToolsSheet(
       Spacer(modifier = Modifier.height(10.dp))
 
       if (selectedTab == 0) {
-        LazyColumn(
-          modifier =
-            Modifier
-              .fillMaxWidth()
-              .height(340.dp)
-              .clip(RoundedCornerShape(10.dp))
-              .background(Color(0xFF070A0F))
-              .border(1.dp, WorkbenchBorder, RoundedCornerShape(10.dp))
-              .padding(10.dp),
-          verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-          if (state.logs.isEmpty()) {
-            item {
-              Text(
-                text = "Console buffer empty. Interact with buttons or app stdout.",
-                fontFamily = JetBrainsMonoFontFamily,
-                fontSize = 11.sp,
-                color = WorkbenchTextSecondary,
-              )
-            }
-          } else {
-            items(state.logs.asReversed(), key = { it.id }) { entry ->
-              val tagColor =
-                when (entry.level) {
-                  LogLevel.INFO -> AccentCyan
-                  LogLevel.WARN -> AccentAmber
-                  LogLevel.ERROR -> AccentRose
-                  LogLevel.INPUT -> AccentEmerald
+        SelectionContainer {
+          LazyColumn(
+            modifier =
+              Modifier
+                .fillMaxWidth()
+                .height(340.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF070A0F))
+                .border(1.dp, WorkbenchBorder, RoundedCornerShape(10.dp))
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            if (state.logs.isEmpty()) {
+              item {
+                Text(
+                  text = "Console buffer empty. Interact with buttons or app stdout.",
+                  fontFamily = JetBrainsMonoFontFamily,
+                  fontSize = 11.sp,
+                  color = WorkbenchTextSecondary,
+                )
+              }
+            } else {
+              items(state.logs.asReversed(), key = { it.id }) { entry ->
+                val tagColor =
+                  when (entry.level) {
+                    LogLevel.INFO -> AccentCyan
+                    LogLevel.WARN -> AccentAmber
+                    LogLevel.ERROR -> AccentRose
+                    LogLevel.INPUT -> AccentEmerald
+                  }
+                val isMultiline = entry.message.contains('\n')
+                if (isMultiline) {
+                  Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                      text = "${entry.timestamp} [${entry.level.tag}]",
+                      fontFamily = JetBrainsMonoFontFamily,
+                      fontSize = 10.sp,
+                      color = tagColor,
+                    )
+                    Text(
+                      text = entry.message,
+                      fontFamily = JetBrainsMonoFontFamily,
+                      fontSize = 10.sp,
+                      lineHeight = 14.sp,
+                      color = if (entry.level == LogLevel.ERROR) Color(0xFFFECDD3) else Color(0xFFE2E8F0),
+                      modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    )
+                  }
+                } else {
+                  Row(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                      text = "${entry.timestamp} [${entry.level.tag}] ",
+                      fontFamily = JetBrainsMonoFontFamily,
+                      fontSize = 10.sp,
+                      color = tagColor,
+                    )
+                    Text(
+                      text = entry.message,
+                      fontFamily = JetBrainsMonoFontFamily,
+                      fontSize = 10.sp,
+                      color = Color(0xFFE2E8F0),
+                    )
+                  }
                 }
-              Row(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                  text = "${entry.timestamp} [${entry.level.tag}] ",
-                  fontFamily = JetBrainsMonoFontFamily,
-                  fontSize = 10.sp,
-                  color = tagColor,
-                )
-                Text(
-                  text = entry.message,
-                  fontFamily = JetBrainsMonoFontFamily,
-                  fontSize = 10.sp,
-                  color = Color(0xFFE2E8F0),
-                )
               }
             }
           }

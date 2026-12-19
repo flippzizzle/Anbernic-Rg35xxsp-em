@@ -7,8 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AppLibraryRepository
 import com.example.data.HardwarePreferences
 import com.example.engine.Chip8Engine
+import com.example.engine.EmbeddedPythonRuntime
 import com.example.engine.Love2dRuntime
-import com.example.engine.PygameMiniRuntime
 import com.example.engine.RetroBuzzerAudio
 import com.example.engine.ShellScriptRuntime
 import com.example.engine.ShellScreenState
@@ -77,7 +77,7 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
   private var nextLogId = 1L
 
   private var activeLoveRuntime: Love2dRuntime? = null
-  private var activePygameRuntime: PygameMiniRuntime? = null
+  private var activePythonRuntime: EmbeddedPythonRuntime? = null
   private var activeShellRuntime: ShellScriptRuntime? = null
 
   init {
@@ -147,9 +147,9 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
   private fun stopActiveRuntimes() {
     runtimeJob?.cancel()
     secondaryJob?.cancel()
-    activePygameRuntime?.stop()
+    activePythonRuntime?.stop()
     activeLoveRuntime = null
-    activePygameRuntime = null
+    activePythonRuntime = null
     activeShellRuntime = null
     _runtimeBitmap.value = null
   }
@@ -179,25 +179,29 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
 
   private fun startPygameApp(app: AnbernicAppEntry) {
     val dir = File(app.localDirPath)
-    val py = PygameMiniRuntime(dir, app.entryFile, ::appendLog)
-    activePygameRuntime = py
+    lateinit var py: EmbeddedPythonRuntime
+    py = EmbeddedPythonRuntime(
+      context = getApplication<Application>().applicationContext,
+      appDir = dir,
+      entryFile = app.entryFile,
+      onLog = ::appendLog,
+      onFramePresented = { bmp ->
+        if (!_uiState.value.lidClosed && activePythonRuntime === py) {
+          _runtimeBitmap.value = bmp
+          _runtimeFrameTick.value = System.nanoTime()
+        }
+      },
+    )
+    activePythonRuntime = py
     _runtimeBitmap.value = py.getDisplayBitmap()
+    _runtimeFrameTick.value = System.nanoTime()
 
     runtimeJob =
       viewModelScope.launch(Dispatchers.Default) {
         py.runBlocking()
-        _runtimeBitmap.value = py.getDisplayBitmap()
-        _runtimeFrameTick.value = System.nanoTime()
-      }
-
-    secondaryJob =
-      viewModelScope.launch(Dispatchers.Default) {
-        while (isActive) {
-          if (!_uiState.value.lidClosed) {
-            _runtimeBitmap.value = py.getDisplayBitmap()
-            _runtimeFrameTick.value = System.nanoTime()
-          }
-          delay(16L)
+        if (activePythonRuntime === py) {
+          _runtimeBitmap.value = py.getDisplayBitmap()
+          _runtimeFrameTick.value = System.nanoTime()
         }
       }
   }
@@ -269,7 +273,7 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
     }
 
     activeLoveRuntime?.onButtonEvent(button, isDown)
-    activePygameRuntime?.onButtonEvent(button, isDown)
+    activePythonRuntime?.onButtonEvent(button, isDown)
     if (isDown) {
       activeShellRuntime?.let { _shellState.value = it.handleButton(button) }
     }
@@ -405,7 +409,7 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
         message = message,
       )
     _uiState.update { state ->
-      val combined = (state.logs + entry).takeLast(160)
+      val combined = (state.logs + entry).takeLast(400)
       state.copy(logs = combined)
     }
   }

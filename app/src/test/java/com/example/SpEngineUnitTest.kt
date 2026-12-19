@@ -1,13 +1,18 @@
 package com.example
 
+import android.graphics.Color
+import com.example.engine.AnbernicPackageParser
 import com.example.engine.BuiltInApps
 import com.example.engine.Chip8Engine
 import com.example.engine.Love2dRuntime
-import com.example.engine.PygameMiniRuntime
 import com.example.engine.ShellScriptRuntime
+import com.example.engine.SpDisplayBackend
 import com.example.engine.WebBridgeHtmlInjector
+import com.example.model.LogLevel
 import com.example.model.SpButton
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.io.path.createTempDirectory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -85,32 +90,6 @@ class SpEngineUnitTest {
   }
 
   @Test
-  fun pygameRuntimeExecutesPythonAndRendersFrame() {
-    val dir = createTempDirectory("py_test").toFile()
-    try {
-      File(dir, "main.py").writeText(
-        """
-        import pygame
-        pygame.init()
-        screen = pygame.display.set_mode((640, 480))
-        screen.fill((10, 20, 30))
-        pygame.draw.rect(screen, (56, 189, 248), pygame.Rect(40, 40, 120, 80))
-        pygame.display.flip()
-        print("PY_DONE")
-        """.trimIndent()
-      )
-      val logs = mutableListOf<String>()
-      val py = PygameMiniRuntime(dir, "main.py") { _, msg -> logs.add(msg) }
-      py.runBlocking()
-      assertNull(py.errorMessage)
-      assertTrue(logs.contains("PY_DONE"))
-      assertEquals(640, py.getDisplayBitmap().width)
-    } finally {
-      dir.deleteRecursively()
-    }
-  }
-
-  @Test
   fun shellScriptRuntimeHandlesDialogMenuWithDpadAndA() {
     val dir = createTempDirectory("sh_test").toFile()
     try {
@@ -133,80 +112,6 @@ class SpEngineUnitTest {
   }
 
   @Test
-  fun pygameRuntimeSupportsDocstringsTypeAnnotationsSubfolderAssetsAndJoystick() {
-    val root = createTempDirectory("py_studio_test").toFile()
-    try {
-      val sub = File(root, "Equine Studio").apply { mkdirs() }
-      File(sub, "save.json").writeText("""{"stable": "Emerald Downs", "gold": 250}""")
-      File(sub, "game.py").writeText(
-        """
-        ${"\"\"\""}
-        Equine Studio Anbernic Game
-        Multi-line docstring check!
-        ${"\"\"\""}
-        import json
-        import os
-        import pygame
-
-        class Horse:
-            def __init__(self, name: str, speed: int = 5) -> None:
-                self.name = name
-                self.speed = speed
-
-        class Racer(Horse):
-            def __init__(self, name: str) -> None:
-                super().__init__(name, 9)
-
-        def load_save(filename: str) -> dict:
-            if not os.path.exists(filename):
-                return {"gold": 0}
-            with open(filename, "r") as f:
-                return json.load(f)
-
-        def main() -> None:
-            pygame.init()
-            pygame.joystick.init()
-            joy = pygame.joystick.Joystick(0)
-            joy.init()
-            screen = pygame.display.set_mode((640, 480))
-            data = load_save("save.json")
-            racer = Racer("Comet")
-            squares = [x * x for x in range(1, 5) if x % 2 == 0]
-            double = lambda v: v * 2
-            screen.fill((12, 18, 28))
-            surf = pygame.Surface((40, 40))
-            rot = pygame.transform.rotate(surf, 45)
-            screen.blit(rot, (100, 100))
-            hat_ok = joy.get_hat(0) == [1, 0]
-            for ev in pygame.event.get():
-                if ev.type == pygame.JOYHATMOTION and ev.value == [1, 0]:
-                    hat_ok = True
-            font = pygame.font.SysFont(None, 20, bold=True)
-            txt = font.render(f"{racer.name}:{data['gold']:.0f}:{double(squares[0])}", True, (255, 255, 255))
-            screen.blit(txt, (20, 20))
-            pygame.display.flip()
-            print(f"STUDIO_OK:{hat_ok}:{joy.get_name()}")
-            return
-
-        if __name__ == "__main__":
-            main()
-        """.trimIndent()
-      )
-      val logs = mutableListOf<String>()
-      val py = PygameMiniRuntime(root, "Equine Studio/game.py") { _, msg -> logs.add(msg) }
-      py.onButtonEvent(SpButton.RIGHT, true)
-      py.runBlocking()
-      assertNull("Unexpected Python error: ${py.errorMessage}", py.errorMessage)
-      assertTrue(
-        "Expected STUDIO_OK log, got: $logs",
-        logs.any { it.contains("STUDIO_OK:True:Anbernic RG35XXSP") },
-      )
-    } finally {
-      root.deleteRecursively()
-    }
-  }
-
-  @Test
   fun shellParserExtractsSubfolderPyTargetWithSpaces() {
     val sh =
       """
@@ -216,179 +121,93 @@ class SpEngineUnitTest {
       fi
       python3 "${'$'}HERE/Equine Studio/game.py"
       """.trimIndent()
-    val targets = com.example.engine.AnbernicPackageParser.extractTargetPathsFromShell(sh, "Equine Studio")
+    val targets = AnbernicPackageParser.extractTargetPathsFromShell(sh, "Equine Studio")
     assertTrue(targets.any { it.equals("Equine Studio/game.py", ignoreCase = true) })
   }
 
   @Test
-  fun pygameSpriteLocalsAndMultilevelSuperWorkCleanly() {
-    val dir = createTempDirectory("py_sprite_test").toFile()
-    try {
-      File(dir, "main.py").writeText(
-        """
-        import pygame
-        from pygame.locals import K_UP, QUIT
+  fun spDisplayBackendHandlesFramesPixelsFontsEventsAndDiagnostics() {
+    val logs = mutableListOf<Pair<LogLevel, String>>()
+    var presentedCount = 0
+    val backend = SpDisplayBackend(
+      onLog = { level, msg -> logs.add(level to msg) },
+      onFramePresented = { presentedCount++ },
+    )
 
-        class BaseActor(pygame.sprite.Sprite):
-            def __init__(self):
-                super().__init__()
-                self.tier = 1
+    backend.setDisplayMode(320, 240)
+    backend.clear(10, 20, 30, 255)
+    backend.fillRect(10f, 10f, 50f, 40f, 255, 100, 0, 255)
 
-        class MidActor(BaseActor):
-            def __init__(self):
-                super().__init__()
-                self.tier += 10
+    // Test SDL_UpdateTexture raw ARGB8888 decoding (little-endian [B, G, R, A])
+    val texId = backend.createTexture(2, 2, SpDisplayBackend.SDL_PIXELFORMAT_ARGB8888)
+    val rawArgb = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+    repeat(4) { rawArgb.putInt(0xFF00FF00.toInt()) }
+    assertEquals(0, backend.updateTextureBytes(texId, false, 0, 0, 2, 2, rawArgb.array(), 8, SpDisplayBackend.SDL_PIXELFORMAT_ARGB8888))
+    backend.renderCopy(texId, false, 0, 0, 0, 0, true, 80f, 20f, 16f, 16f)
+    backend.present()
 
-        class TopActor(MidActor):
-            def __init__(self):
-                super().__init__()
-                self.image = pygame.Surface((16, 16))
-                self.image.fill((255, 0, 255))
-                self.image.set_colorkey((255, 0, 255))
-                self.rect = self.image.get_rect(midtop=(320, 100))
+    assertTrue(backend.hasPresented())
+    assertEquals(1, presentedCount)
+    assertEquals(1L, backend.getFrameCount())
+    assertEquals(640, backend.getDisplayBitmap().width)
+    assertEquals(480, backend.getDisplayBitmap().height)
 
-            def update(self, dx):
-                self.rect.x += dx
+    // Test TTF measurement returns positive width & height even under Robolectric JVM
+    val fontId = backend.openFont("", 20f)
+    val sz = backend.measureText(fontId, "Hello SP")
+    assertTrue("Expected positive font width, got ${sz[0]}", sz[0] > 0)
+    assertTrue("Expected positive font height, got ${sz[1]}", sz[1] > 0)
 
-        pygame.init()
-        screen = pygame.display.set_mode((640, 480))
-        grp = pygame.sprite.Group()
-        actor = TopActor()
-        grp.add(actor)
-        grp.update(5)
-        grp.draw(screen)
-        print(f"SPRITE_OK:{actor.tier}:{len(grp)}:{actor.rect.midtop[0]}:{K_UP}:{QUIT}")
-        """.trimIndent()
-      )
-      val logs = mutableListOf<String>()
-      val py = PygameMiniRuntime(dir, "main.py") { _, msg -> logs.add(msg) }
-      py.runBlocking()
-      assertNull("Unexpected Python error: ${py.errorMessage}", py.errorMessage)
-      assertTrue(
-        "Expected SPRITE_OK log, got: $logs",
-        logs.any { it.contains("SPRITE_OK:11:1:325:273:256") },
-      )
-    } finally {
-      dir.deleteRecursively()
-    }
-  }
+    val txtSurf = backend.renderTextSurface(fontId, "Hello", 255, 255, 255, 255, false, 0, 0, 0, 0)
+    assertTrue(txtSurf > 0)
+    val txtTex = backend.createTextureFromSurface(txtSurf)
+    assertTrue(txtTex > 0)
+    backend.freeSurface(txtSurf)
+    backend.destroyTexture(txtTex)
+    backend.closeFont(fontId)
 
-  @Test
-  fun pythonMultiModuleImportRealpathAndOpenWorkCleanly() {
-    val root = createTempDirectory("py_kitchen_test").toFile()
-    try {
-      val sub = File(root, "Lincolns_Kitchen").apply { mkdirs() }
-      File(sub, "data.json").writeText("""{"recipe": "Pancakes", "servings": 4}""")
-      File(sub, "notes.txt").writeText("line1\nline2\n")
-      File(sub, "main.py").writeText(
-        """
-        import os, sys, json, ctypes
-        from pathlib import Path
+    // Test controller event queue & hat state
+    backend.onButtonEvent(SpButton.RIGHT, true)
+    assertEquals(SpDisplayBackend.SDL_HAT_RIGHT, backend.getHeldHatValue())
+    assertEquals(1, backend.getHeldHatX())
+    assertTrue(backend.isKeySymPressed(SpDisplayBackend.SDLK_RIGHT))
+    val ev1 = backend.pollEvent()
+    assertNotNull(ev1)
+    assertEquals(SpDisplayBackend.SDL_KEYDOWN, ev1!![0])
+    assertEquals(SpDisplayBackend.SDLK_RIGHT, ev1[1])
 
-        here = os.path.dirname(os.path.realpath(__file__))
-        with open(os.path.join(here, "data.json"), "r") as f:
-            data = json.load(f)
+    backend.onButtonEvent(SpButton.A, true)
+    assertTrue(backend.isJoyButtonPressed(0))
+    assertTrue(backend.isControllerButtonPressed(SpDisplayBackend.SDL_CONTROLLER_BUTTON_A))
 
-        p = Path(__file__).resolve().parent / "notes.txt"
-        lines = []
-        with open(file=str(p), mode="r") as nf:
-            for ln in nf:
-                lines.append(ln.strip())
+    // Test unsupported API diagnostic logging and error screen rendering
+    backend.logUnsupported("SDL2.SDL_FakeMissing", "test")
+    assertTrue(logs.any { it.first == LogLevel.ERROR && it.second.contains("SDL2.SDL_FakeMissing") })
+    backend.renderDiagnosticError("CPYTHON ERROR", "Traceback (most recent call last):\n  File \"game.py\", line 1\nRuntimeError: Boom")
+    assertEquals(2, presentedCount)
 
-        with open(str(p), "rb") as bf:
-            raw = bf.read()
-        head = raw[0:5]
+    // Test stop flag enqueues SDL_QUIT
+    backend.clearEvents()
+    backend.requestStop()
+    assertTrue(backend.isStopRequested())
+    val quitEv = backend.pollEvent()
+    assertNotNull(quitEv)
+    assertEquals(SpDisplayBackend.SDL_QUIT, quitEv!![0])
 
-        print(f"KITCHEN_OK:{data['recipe']}:{len(lines)}:{head.decode('utf-8')}:{ctypes is not None}:{sys is not None}")
-        """.trimIndent()
-      )
-      val logs = mutableListOf<String>()
-      val py = PygameMiniRuntime(root, "Lincolns_Kitchen/main.py") { _, msg -> logs.add(msg) }
-      py.runBlocking()
-      assertNull("Unexpected Python error: ${py.errorMessage}", py.errorMessage)
-      assertTrue(
-        "Expected KITCHEN_OK log, got: $logs",
-        logs.any { it.contains("KITCHEN_OK:Pancakes:2:line1:True:True") },
-      )
-    } finally {
-      root.deleteRecursively()
-    }
-  }
+    // Test direct surface pixel round-trip and texture query metadata
+    val pxSurf = backend.createSurface(4, 4)
+    backend.setSurfacePixel(pxSurf, 1, 2, 12, 34, 56, 255)
+    val px = backend.getSurfacePixel(pxSurf, 1, 2)
+    assertEquals(12, px[0])
+    assertEquals(34, px[1])
+    assertEquals(56, px[2])
+    assertEquals(255, px[3])
+    backend.freeSurface(pxSurf)
 
-  @Test
-  fun ctypesSdl2BridgeRendersPollsEventsAndLoadsTtf() {
-    val dir = createTempDirectory("py_sdl2_test").toFile()
-    try {
-      File(dir, "game.py").writeText(
-        """
-        import ctypes
-        import ctypes.util
-
-        sdl_path = ctypes.util.find_library("SDL2")
-        if not sdl_path:
-            raise RuntimeError("SDL2 unavailable")
-        sdl = ctypes.CDLL(sdl_path)
-        ttf = ctypes.CDLL(ctypes.util.find_library("SDL2_ttf"))
-
-        class SDL_Rect(ctypes.Structure):
-            _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int), ("w", ctypes.c_int), ("h", ctypes.c_int)]
-
-        class SDL_Color(ctypes.Structure):
-            _fields_ = [("r", ctypes.c_uint8), ("g", ctypes.c_uint8), ("b", ctypes.c_uint8), ("a", ctypes.c_uint8)]
-
-        class SDL_Event(ctypes.Union):
-            _fields_ = [("type", ctypes.c_uint32), ("padding", ctypes.c_uint8 * 56)]
-
-        assert sdl.SDL_Init(0x00000020 | 0x00000200) == 0
-        win = sdl.SDL_CreateWindow(b"Test", 0, 0, 640, 480, 0)
-        ren = sdl.SDL_CreateRenderer(win, -1, 2)
-        sdl.SDL_RenderSetLogicalSize(ren, 640, 480)
-
-        sdl.SDL_SetRenderDrawColor(ren, 16, 24, 40, 255)
-        sdl.SDL_RenderClear(ren)
-
-        rect = SDL_Rect(20, 20, 100, 60)
-        sdl.SDL_SetRenderDrawColor(ren, 255, 120, 40, 255)
-        sdl.SDL_RenderFillRect(ren, ctypes.byref(rect))
-
-        pix = (ctypes.c_uint32 * (16 * 16))()
-        pix[0] = 0xFF00FF00
-        tex = sdl.SDL_CreateTexture(ren, 0, 1, 16, 16)
-        sdl.SDL_UpdateTexture(tex, None, pix, 16 * 4)
-        dst = SDL_Rect(150, 20, 32, 32)
-        sdl.SDL_RenderCopy(ren, tex, None, ctypes.byref(dst))
-
-        ttf.TTF_Init()
-        font = ttf.TTF_OpenFont(b"missing.ttf", 20)
-        w = ctypes.c_int(0)
-        h = ctypes.c_int(0)
-        ttf.TTF_SizeUTF8(font, b"Hello SP", ctypes.byref(w), ctypes.byref(h))
-        tsurf = ttf.TTF_RenderUTF8_Blended(font, b"Hello SP", SDL_Color(255, 255, 255, 255))
-        ttex = sdl.SDL_CreateTextureFromSurface(ren, tsurf)
-        sdl.SDL_RenderCopy(ren, ttex, None, ctypes.byref(SDL_Rect(20, 120, w.value, h.value)))
-        sdl.SDL_RenderPresent(ren)
-
-        ev = SDL_Event()
-        got_event = False
-        while sdl.SDL_PollEvent(ctypes.byref(ev)):
-            if ev.type != 0:
-                got_event = True
-
-        print(f"SDL2_OK:{w.value > 0}:{h.value > 0}:{got_event}:{sdl_path}")
-        """.trimIndent()
-      )
-      val logs = mutableListOf<String>()
-      val py = PygameMiniRuntime(dir, "game.py") { _, msg -> logs.add(msg) }
-      py.onButtonEvent(SpButton.A, true)
-      py.runBlocking()
-      assertNull("Unexpected Python error: ${py.errorMessage}", py.errorMessage)
-      assertTrue(
-        "Expected SDL2_OK log, got: $logs",
-        logs.any { it.contains("SDL2_OK:True:True:True:libSDL2-2.0.so.0") },
-      )
-      assertEquals(640, py.getDisplayBitmap().width)
-    } finally {
-      dir.deleteRecursively()
-    }
+    val q = backend.queryTexture(texId)
+    assertEquals(SpDisplayBackend.SDL_PIXELFORMAT_ARGB8888, q[0])
+    assertEquals(2, q[1])
+    assertEquals(2, q[2])
+    backend.destroyTexture(texId)
   }
 }
