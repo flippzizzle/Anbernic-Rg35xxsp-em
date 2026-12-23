@@ -73,12 +73,28 @@ class MainActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    installCrashTraceRecorder()
     enableEdgeToEdge()
     setContent {
       SpAppLabTheme {
         SpAppLabRoot(viewModel = viewModel)
       }
     }
+  }
+
+  private fun installCrashTraceRecorder() {
+    if (crashHandlerInstalled) return
+    crashHandlerInstalled = true
+    val repo = com.example.data.AppLibraryRepository(applicationContext)
+    val previous = Thread.getDefaultUncaughtExceptionHandler()
+    Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+      runCatching { repo.saveLastCrashTrace("[${thread.name}] ${throwable.stackTraceToString()}") }
+      previous?.uncaughtException(thread, throwable)
+    }
+  }
+
+  companion object {
+    @Volatile private var crashHandlerInstalled = false
   }
 
   // Forward physical Bluetooth controller / keyboard presses directly into the RG35XXSP

@@ -444,15 +444,25 @@ class _SdlBridgeState:
             if _is_null_ptr(ev_ptr):
                 return
             obj = _unwrap_ptr(ev_ptr)
-            if isinstance(obj, (ctypes.Structure, ctypes.Union)):
-                n = min(ctypes.sizeof(obj), len(buf))
-                ctypes.memmove(ctypes.addressof(obj), bytes(buf[:n]), n)
-            elif isinstance(obj, ctypes.Array):
+            if isinstance(obj, (ctypes.Structure, ctypes.Union, ctypes.Array)):
                 n = min(ctypes.sizeof(obj), len(buf))
                 ctypes.memmove(ctypes.addressof(obj), bytes(buf[:n]), n)
             elif isinstance(ev_ptr, ctypes._Pointer) and isinstance(obj, (ctypes.c_uint8, ctypes.c_byte, ctypes.c_char)):
-                # Caller passed POINTER(c_ubyte/c_char) pointing to a 56-byte SDL_Event buffer
-                ctypes.memmove(ctypes.addressof(obj), bytes(buf), len(buf))
+                target_addr = ctypes.addressof(obj)
+                safe_len = 0
+                backing_objs = getattr(ev_ptr, "_objects", None)
+                if isinstance(backing_objs, dict):
+                    for backing in backing_objs.values():
+                        if isinstance(backing, (ctypes.Array, ctypes.Structure, ctypes.Union)):
+                            start = ctypes.addressof(backing)
+                            end = start + ctypes.sizeof(backing)
+                            if start <= target_addr < end:
+                                safe_len = max(safe_len, end - target_addr)
+                if safe_len > 0:
+                    n = min(safe_len, len(buf))
+                    ctypes.memmove(target_addr, bytes(buf[:n]), n)
+                else:
+                    b.logWarn(f"SDL_PollEvent ignored unsized {type(ev_ptr).__name__} event pointer to prevent memory corruption")
             elif isinstance(ev_ptr, int) and ev_ptr != 0:
                 ctypes.memmove(ev_ptr, bytes(buf), len(buf))
             elif isinstance(ev_ptr, ctypes.c_void_p) and ev_ptr.value:

@@ -58,6 +58,37 @@ class AppLibraryRepository(private val context: Context) {
       .apply()
   }
 
+  /**
+   * Synchronously records the app currently booting so a native/process crash before stabilization
+   * triggers automatic safe-mode fallback on the next cold start.
+   */
+  fun markAppBooting(appId: String) {
+    prefs.edit().putString(KEY_PENDING_BOOT_APP_ID, appId).commit()
+  }
+
+  fun getPendingBootAppId(): String? = prefs.getString(KEY_PENDING_BOOT_APP_ID, null)
+
+  fun clearPendingBoot() {
+    prefs.edit().remove(KEY_PENDING_BOOT_APP_ID).commit()
+  }
+
+  fun saveLastCrashTrace(trace: String) {
+    prefs.edit().putString(KEY_LAST_CRASH_TRACE, trace.take(4000)).commit()
+  }
+
+  fun consumeLastCrashTrace(): String? {
+    val trace = prefs.getString(KEY_LAST_CRASH_TRACE, null)
+    if (trace != null) {
+      prefs.edit().remove(KEY_LAST_CRASH_TRACE).commit()
+    }
+    return trace
+  }
+
+  companion object {
+    private const val KEY_PENDING_BOOT_APP_ID = "pending_boot_app_id"
+    private const val KEY_LAST_CRASH_TRACE = "last_crash_trace"
+  }
+
   fun loadAllApps(): List<AnbernicAppEntry> {
     val imported = loadImportedApps()
     return imported + BuiltInApps.entries

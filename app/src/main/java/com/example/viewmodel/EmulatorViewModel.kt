@@ -24,6 +24,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -74,7 +75,8 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
   private var runtimeJob: Job? = null
   private var secondaryJob: Job? = null
   private var bootJob: Job? = null
-  private var nextLogId = 1L
+  private var healthJob: Job? = null
+  private val nextLogId = AtomicLong(1L)
 
   private var activeLoveRuntime: Love2dRuntime? = null
   private var activePythonRuntime: EmbeddedPythonRuntime? = null
@@ -83,7 +85,19 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
   init {
     val prefs = repository.loadPreferences()
     val apps = repository.loadAllApps()
-    val initialApp = apps.firstOrNull { it.id == prefs.lastActiveAppId } ?: apps.firstOrNull()
+    val crashedBootAppId = repository.getPendingBootAppId()
+    val lastCrashTrace = repository.consumeLastCrashTrace()
+
+    val fallbackApp = apps.firstOrNull { it.id == "builtin_hw_tester" } ?: apps.firstOrNull()
+    val requestedApp = apps.firstOrNull { it.id == prefs.lastActiveAppId } ?: fallbackApp
+    val initialApp =
+      if (crashedBootAppId != null && crashedBootAppId == requestedApp?.id && requestedApp.isBuiltIn.not()) {
+        repository.clearPendingBoot()
+        fallbackApp
+      } else {
+        if (crashedBootAppId != null) repository.clearPendingBoot()
+        requestedApp
+      }
 
     _uiState.value =
       EmulatorUiState(
@@ -98,12 +112,23 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
       )
 
     appendLog(LogLevel.INFO, "RG35XXSP Virtual Hardware initialized (640x480 4:3 IPS)")
-    initialApp?.let { launchApp(it, playBoot = true) }
+    if (lastCrashTrace != null) {
+      appendLog(LogLevel.ERROR, "Recovered from previous crash:\n$lastCrashTrace")
+    }
+    if (crashedBootAppId != null && initialApp?.id != crashedBootAppId) {
+      val crashedName = apps.firstOrNull { it.id == crashedBootAppId }?.name ?: crashedBootAppId
+      val notice = "Safe mode: '$crashedName' crashed on last start — switched to Hardware Tester"
+      _uiState.update { it.copy(importMessage = notice) }
+      appendLog(LogLevel.WARN, notice)
+    }
+
+    initialApp?.let { launchApp(it, playBoot = true, coldStartDelayMs = if (it.isBuiltIn) 0L else 250L) }
   }
 
-  fun launchApp(app: AnbernicAppEntry, playBoot: Boolean = true) {
+  fun launchApp(app: AnbernicAppEntry, playBoot: Boolean = true, coldStartDelayMs: Long = 0L) {
     stopActiveRuntimes()
     bootJob?.cancel()
+    healthJob?.cancel()
 
     _uiState.update {
       it.copy(
@@ -116,6 +141,16 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
     }
 
     persistPrefs()
+    if (!app.isBuiltIn) {
+      repository.markAppBooting(app.id)
+      healthJob =
+        viewModelScope.launch {
+          delay(3000L + coldStartDelayMs)
+          repository.clearPendingBoot()
+        }
+    } else {
+      repository.clearPendingBoot()
+    }
     appendLog(LogLevel.INFO, "Launching [${app.type.badge}] ${app.name} (${app.entryFile})")
 
     if (playBoot && _uiState.value.soundEnabled) {
@@ -125,7 +160,7 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
     when (app.type) {
       AnbernicAppType.CHIP8_ROM -> startChip8App(app)
       AnbernicAppType.LOVE2D_LUA -> startLove2dApp(app)
-      AnbernicAppType.PYTHON_PYGAME -> startPygameApp(app)
+      AnbernicAppType.PYTHON_PYGAME -> startPygameApp(app, coldStartDelayMs)
       AnbernicAppType.SHELL_SCRIPT -> startShellScriptApp(app)
       AnbernicAppType.WEB_BUNDLE, AnbernicAppType.ANBERNIC_PACKAGE -> Unit
     }
@@ -147,6 +182,7 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
   private fun stopActiveRuntimes() {
     runtimeJob?.cancel()
     secondaryJob?.cancel()
+    healthJob?.cancel()
     activePythonRuntime?.stop()
     activeLoveRuntime = null
     activePythonRuntime = null
@@ -177,7 +213,7 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
       }
   }
 
-  private fun startPygameApp(app: AnbernicAppEntry) {
+  private fun startPygameApp(app: AnbernicAppEntry, coldStartDelayMs: Long = 0L) {
     val dir = File(app.localDirPath)
     lateinit var py: EmbeddedPythonRuntime
     py = EmbeddedPythonRuntime(
@@ -198,6 +234,9 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
 
     runtimeJob =
       viewModelScope.launch(Dispatchers.Default) {
+        if (coldStartDelayMs > 0L) {
+          delay(coldStartDelayMs)
+        }
         py.runBlocking()
         if (activePythonRuntime === py) {
           _runtimeBitmap.value = py.getDisplayBitmap()
@@ -401,10 +440,11 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun appendLog(level: LogLevel, message: String) {
+    val ts = synchronized(timeFormat) { timeFormat.format(Date()) }
     val entry =
       ConsoleLogEntry(
-        id = nextLogId++,
-        timestamp = timeFormat.format(Date()),
+        id = nextLogId.getAndIncrement(),
+        timestamp = ts,
         level = level,
         message = message,
       )
@@ -436,6 +476,7 @@ class EmulatorViewModel(application: Application) : AndroidViewModel(application
   override fun onCleared() {
     super.onCleared()
     stopActiveRuntimes()
+    repository.clearPendingBoot()
     bootJob?.cancel()
   }
 }

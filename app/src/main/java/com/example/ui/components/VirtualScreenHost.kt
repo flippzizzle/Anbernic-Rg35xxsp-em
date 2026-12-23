@@ -236,17 +236,21 @@ private fun BitmapRuntimeScreen(
   Box(modifier = modifier.background(Color.Black), contentAlignment = Alignment.Center) {
     if (bitmap != null) {
       val img = remember(bitmap, frameTick) {
-        synchronized(bitmap) {
-          bitmap.copy(Bitmap.Config.ARGB_8888, false).asImageBitmap()
-        }
+        runCatching {
+          synchronized(bitmap) {
+            if (!bitmap.isRecycled) bitmap.copy(Bitmap.Config.ARGB_8888, false)?.asImageBitmap() else null
+          }
+        }.getOrNull()
       }
-      Image(
-        bitmap = img,
-        contentDescription = "640x480 runtime display",
-        contentScale = ContentScale.FillBounds,
-        filterQuality = FilterQuality.None,
-        modifier = Modifier.fillMaxSize(),
-      )
+      if (img != null) {
+        Image(
+          bitmap = img,
+          contentDescription = "640x480 runtime display",
+          contentScale = ContentScale.FillBounds,
+          filterQuality = FilterQuality.None,
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
     } else {
       Text(
         text = "STARTING RUNTIME...",

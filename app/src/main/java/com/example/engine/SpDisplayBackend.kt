@@ -566,8 +566,8 @@ class SpDisplayBackend(
 
   fun copySurface(id: Int): Int {
     val s = surfaces[id] ?: return 0
+    val bmp = runCatching { s.bitmap.copy(Bitmap.Config.ARGB_8888, true) }.getOrNull() ?: return 0
     val newId = nextId.incrementAndGet()
-    val bmp = s.bitmap.copy(Bitmap.Config.ARGB_8888, true)
     surfaces[newId] = SurfaceHolder(bmp, colorKey = s.colorKey, alpha = s.alpha)
     return newId
   }
@@ -575,8 +575,12 @@ class SpDisplayBackend(
   fun loadImageSurface(path: String): Int {
     val file = File(path)
     if (!file.exists()) return 0
-    val decoded = BitmapFactory.decodeFile(file.absolutePath) ?: return 0
-    val mutable = decoded.copy(Bitmap.Config.ARGB_8888, true)
+    val decoded = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull() ?: return 0
+    val mutable = runCatching { decoded.copy(Bitmap.Config.ARGB_8888, true) }.getOrNull()
+    if (mutable == null) {
+      decoded.recycle()
+      return 0
+    }
     if (decoded != mutable) decoded.recycle()
     val id = nextId.incrementAndGet()
     surfaces[id] = SurfaceHolder(mutable)
@@ -585,8 +589,12 @@ class SpDisplayBackend(
 
   fun loadImageSurfaceBytes(data: ByteArray): Int {
     if (data.isEmpty()) return 0
-    val decoded = BitmapFactory.decodeByteArray(data, 0, data.size) ?: return 0
-    val mutable = decoded.copy(Bitmap.Config.ARGB_8888, true)
+    val decoded = runCatching { BitmapFactory.decodeByteArray(data, 0, data.size) }.getOrNull() ?: return 0
+    val mutable = runCatching { decoded.copy(Bitmap.Config.ARGB_8888, true) }.getOrNull()
+    if (mutable == null) {
+      decoded.recycle()
+      return 0
+    }
     if (decoded != mutable) decoded.recycle()
     val id = nextId.incrementAndGet()
     surfaces[id] = SurfaceHolder(mutable)
@@ -890,8 +898,8 @@ class SpDisplayBackend(
 
   fun createTextureFromSurface(surfId: Int): Int {
     val src = surfaces[surfId] ?: return 0
+    val bmp = runCatching { src.bitmap.copy(Bitmap.Config.ARGB_8888, true) }.getOrNull() ?: return 0
     val id = nextId.incrementAndGet()
-    val bmp = src.bitmap.copy(Bitmap.Config.ARGB_8888, true)
     textures[id] = TextureHolder(bmp)
     return id
   }
